@@ -301,7 +301,12 @@
 
     for (const id of new Set(run.starters)) credit("starters", id, wave);
     for (const id of new Set(run.items)) credit("items", id, wave);
-    for (const key of run.encounters) credit("encounters", key, wave);
+    for (const e of run.encounters) {
+      // Endete der Run kurz nach dem Encounter, war die Wahl vermutlich schuld: stark abwerten.
+      const [key, at] = String(e).split("@");
+      const encWave = Number(at) || 0;
+      credit("encounters", key, encWave && wave - encWave <= 1 ? Math.min(wave, encWave) * 0.3 : wave);
+    }
     for (const b of new Set(run.biomes)) credit("biomes", b, wave);
     if (!won) for (const id of enemies) mem.dangers[id] = (mem.dangers[id] ?? 0) + 1;
 
@@ -1368,7 +1373,7 @@
         best = c;
       }
     }
-    ensureRun().encounters.push(`${type}:${best.i}`);
+    ensureRun().encounters.push(`${type}:${best.i}@${safe(() => s.currentBattle.waveIndex, 0)}`);
     ap.meWantsStrong = false;
     log(`Mystery Encounter ${type}: Option ${best.i + 1}/${options.length}`);
     h.setCursor(best.i);
