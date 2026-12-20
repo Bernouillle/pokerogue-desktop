@@ -549,7 +549,10 @@
       const danger = foeFirst ? threat : threat * 0.6;
       const dangerBias = foes.some(f => (ap.memory?.dangers?.[f.species.speciesId] ?? 0) >= 2) ? 0.15 : 0;
       const myMatch = matchup(me, foes);
-      const bench = benchCandidates(s).map(c => ({ ...c, m: matchup(c.p, foes) }));
+      // Der Ersatz steckt den naechsten Treffer ein: nur Pokemon, die das gut aushalten.
+      const bench = benchCandidates(s)
+        .filter(c => threatFromAll(c.p, foes) < 0.6)
+        .map(c => ({ ...c, m: matchup(c.p, foes) }));
       bench.sort((a, b) => b.m - a.m);
       const cand = bench[0];
       const useless = !best || best.score < 0.08;
@@ -596,7 +599,9 @@
     if (ball === undefined) return null;
     const party = s.getPlayerParty();
     const weakest = Math.min(...party.map(p => safe(() => p.species.baseTotal, 999)));
-    if (bst < params.catchMinBst && !(party.length < 3 && bst >= weakest)) return null;
+    // Ein volles Team ist wichtig: bis 4 Pokemon wird fast alles gefangen, danach nur Staerkere.
+    const wanted = party.length < 4 ? bst >= 200 : bst >= Math.min(params.catchMinBst, weakest + 40);
+    if (!wanted) return null;
     const lowRisk = threatTo(me, foe) < 0.6;
     if (!lowRisk && !(best?.ko)) return null;
     return { command: Command.BALL, cursor: ball, why: `Fangen ${pname(foe)} (BST ${bst})` };
@@ -801,7 +806,7 @@
     if (!move) return 0;
     const set = p.getMoveset().filter(Boolean);
     if (set.some(m => m.moveId === move.id)) return 0;
-    if (set.length < 4) return 1;
+    if (set.length < 4) return 10;
     const values = set.map(m => slotValue(p, m.getMove(), set.map(x => x.getMove())));
     const worst = Math.min(...values);
     const newVal = slotValue(p, move, [...set.map(x => x.getMove()), move]);
