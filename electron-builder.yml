@@ -1,0 +1,34 @@
+appId: io.github.bernouillle.pokerogue-desktop
+productName: PokeRogue Desktop
+artifactName: PokeRogue-Desktop-Setup-${version}.${ext}
+directories:
+  output: release
+  buildResources: build
+files:
+  - src/**
+  - package.json
+  - "!pokerogue/**"
+extraResources:
+  # Der Offline-Build des Spiels (scripts/build-game.mjs)
+  - from: pokerogue/dist
+    to: game
+  # Optionaler Nur-Lese-Schluessel fuer Updates aus dem privaten Repo (wird in CI erzeugt)
+  - from: build/update-config.json
+    to: update-config.json
+asar: true
+compression: normal
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.png
+nsis:
+  oneClick: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+publish:
+  provider: github
+  owner: Bernouillle
+  repo: pokerogue-desktop
+  private: true
+  releaseType: release

@@ -1,0 +1,129 @@
+name: Release
+
+# Baut die Windows-App und veroeffentlicht sie als GitHub Release.
+# Die installierte App holt sich neue Releases automatisch (electron-updater).
+#
+# - taeglich: prueft, ob PokeRogue (Branch main) eine neue Version hat; wenn ja,
+#   wird das Submodul aktualisiert, gebaut, getestet und veroeffentlicht.
+# - bei jedem Push auf main: neuer Release mit den App-Aenderungen.
+# - manuell: "Run workflow" im Actions-Tab.
+
+on:
+  schedule:
+    - cron: "0 4 * * *" # 05:00 Uhr deutscher Winterzeit
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Auch ohne neue PokeRogue-Version veroeffentlichen"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Neue PokeRogue-Version suchen
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      sha: ${{ steps.decide.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Submodul auf neuesten Stand von PokeRogue main bringen
+        id: bump
+        run: |
+          git submodule update --init --depth 1 pokerogue
+          before=$(git -C pokerogue rev-parse HEAD)
+          git submodule update --remote --depth 1 pokerogue
+          after=$(git -C pokerogue rev-parse HEAD)
+          if [ "$before" != "$after" ]; then
+            version=$(node -p "require('./pokerogue/package.json').version")
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add pokerogue
+            git commit -m "PokeRogue auf ${version} (${after:0:7}) aktualisieren"
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Entscheiden, ob veroeffentlicht wird
+        id: decide
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.bump.outputs.changed }}" = "true" ] \
+             || [ "${{ github.event_name }}" = "push" ] \
+             || [ "${{ github.event_name }}" = "workflow_dispatch" -a "${{ inputs.force }}" = "true" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Keine neue PokeRogue-Version, nichts zu tun."
+          fi
+
+  build:
+    name: Bauen, testen, veroeffentlichen (Windows)
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: pnpm aktivieren
+        run: corepack enable
+
+      - name: App-Abhaengigkeiten installieren
+        run: npm ci
+
+      - name: Spiel bauen
+        env:
+          UPDATE_READ_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
+        run: npm run build:game
+
+      - name: Version setzen (Major.Minor aus package.json, Patch = Laufnummer)
+        shell: bash
+        run: |
+          base=$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')")
+          npm version "${base}.${{ github.run_number }}" --no-git-tag-version --allow-same-version
+
+      - name: Rauchtest (Spiel startet, Kampfszene laeuft)
+        env:
+          SMOKE_SCREENSHOT: smoke.png
+          SMOKE_TIMEOUT_MS: "240000"
+        run: npx electron . --smoke-test
+
+      - name: Rauchtest-Ergebnis hochladen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test
+          path: |
+            smoke-result.json
+            smoke.png
+          if-no-files-found: ignore
+
+      - name: Installer bauen und als Release veroeffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --publish always

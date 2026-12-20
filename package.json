@@ -1,0 +1,28 @@
+{
+  "name": "pokerogue-desktop",
+  "productName": "PokeRogue Desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PokeRogue als Windows-Desktop-App mit automatischen Updates",
+  "main": "src/main.js",
+  "author": "Bernouillle",
+  "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
+    "build:game": "node scripts/build-game.mjs",
+    "start": "electron .",
+    "smoke-test": "electron . --smoke-test",
+    "dist": "electron-builder --win --publish never",
+    "release": "electron-builder --win --publish always"
+  },
+  "dependencies": {
+    "electron-log": "^5.4.4",
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "allowScripts": {
+    "electron-winstaller@5.4.0": true
+  }
+}
