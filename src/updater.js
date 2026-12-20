@@ -2,11 +2,9 @@
 // Geprueft wird nur einmal beim Oeffnen der App. Ein gefundenes Update wird im
 // Hintergrund geladen und nach Rueckfrage sofort oder beim naechsten Beenden
 // installiert. Vor der Installation wird der Spielstand gesichert.
-// Ohne eingebauten Schluessel liest die App oeffentliche Releases (kein Token noetig).
+// Die Releases sind oeffentlich, daher braucht die App keinen Token.
 
 const { app, dialog } = require("electron");
-const fs = require("node:fs");
-const path = require("node:path");
 const log = require("electron-log/main");
 const { autoUpdater } = require("electron-updater");
 const { createBackup } = require("./backup");
@@ -18,15 +16,6 @@ let getWindow = () => null;
 let manualCheck = false;
 let enabled = false;
 
-function readToken() {
-  try {
-    const file = path.join(process.resourcesPath, "update-config.json");
-    return JSON.parse(fs.readFileSync(file, "utf8")).token || "";
-  } catch {
-    return "";
-  }
-}
-
 function initUpdater(windowGetter) {
   getWindow = windowGetter;
   autoUpdater.logger = log;
@@ -37,12 +26,7 @@ function initUpdater(windowGetter) {
     log.info("Updater: Entwicklungsmodus, keine Updates.");
     return;
   }
-  const token = readToken();
-  autoUpdater.setFeedURL(
-    token
-      ? { provider: "github", owner: OWNER, repo: REPO, private: true, token }
-      : { provider: "github", owner: OWNER, repo: REPO },
-  );
+  autoUpdater.setFeedURL({ provider: "github", owner: OWNER, repo: REPO });
   enabled = true;
 
   autoUpdater.on("update-available", info => log.info(`Update verfuegbar: ${info.version}`));

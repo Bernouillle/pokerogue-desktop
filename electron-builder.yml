@@ -12,9 +12,6 @@ extraResources:
   # Der Offline-Build des Spiels (scripts/build-game.mjs)
   - from: pokerogue/dist
     to: game
-  # Optionaler Nur-Lese-Schluessel fuer Updates aus dem privaten Repo (wird in CI erzeugt)
-  - from: build/update-config.json
-    to: update-config.json
 asar: true
 compression: normal
 win:
@@ -30,5 +27,4 @@ publish:
   provider: github
   owner: Bernouillle
   repo: pokerogue-desktop
-  private: true
   releaseType: draft

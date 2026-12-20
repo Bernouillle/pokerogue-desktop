@@ -99,8 +99,6 @@ jobs:
         run: npm ci
 
       - name: Spiel bauen
-        env:
-          UPDATE_READ_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
         run: npm run build:game
 
       - name: Version setzen (Major.Minor aus package.json, Patch = Laufnummer)

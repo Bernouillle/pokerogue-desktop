@@ -75,11 +75,4 @@ if (existsSync(logo)) {
   copyFileSync(logo, join(root, "build", "icon.png"));
 }
 
-// Nur-Lese-Schluessel fuer Updates aus dem privaten Repo. Wird in CI aus dem
-// Secret UPDATE_READ_TOKEN gesetzt; lokal bleibt er leer (dann keine Updates).
-writeFileSync(
-  join(root, "build", "update-config.json"),
-  JSON.stringify({ token: process.env.UPDATE_READ_TOKEN || "" }),
-);
-
 console.log(`\nPokeRogue ${pkg.version} (${commit.slice(0, 7)}) gebaut nach pokerogue/dist`);

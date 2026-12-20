@@ -1,7 +1,7 @@
 # PokeRogue Desktop
 
 [PokeRogue](https://github.com/pagefaultgames/pokerogue) als Windows-App (Electron), offline spielbar,
-mit automatischen Updates fuer App und Spiel. Nur fuer den privaten Gebrauch.
+mit automatischen Updates fuer App und Spiel. Inoffizielles Fanprojekt.
 
 ## Installieren
 
@@ -20,9 +20,7 @@ mit automatischen Updates fuer App und Spiel. Nur fuer den privaten Gebrauch.
   Schlaegt er fehl, wird nichts veroeffentlicht. Ergebnis und Screenshot liegen als Artefakt `smoke-test` am Lauf.
 - Die App prueft **nur beim Oeffnen** auf ein neues Release, laedt es im Hintergrund und fragt dann nach einem
   Neustart (sonst wird beim Beenden installiert). Vor jedem Update wird der Spielstand gesichert.
-- Ohne eingebauten Schluessel liest die App die Releases ohne Anmeldung. Das klappt nur, wenn die Releases
-  oeffentlich erreichbar sind. Ist das Repo privat, kann optional das Secret `UPDATE_READ_TOKEN`
-  (Fine-grained Token, nur *Contents: Read-only* auf dieses Repo) gesetzt werden.
+- Die Releases sind oeffentlich, die App braucht dafuer keinen Token.
 
 ## Spielstaende
 
@@ -64,6 +62,6 @@ Szene lesen (`game.scene.getScene("battle")`).
 
 ## Lizenz
 
-PokeRogue-Code steht unter AGPL-3.0, die Grafiken groesstenteils unter CC-BY-NC-SA-4.0; Pokemon ist eine Marke
-von Nintendo, Game Freak und The Pokemon Company. Dieses Repo und seine Releases sind nur fuer den privaten
-Gebrauch und werden nicht oeffentlich verteilt.
+Der Code dieses Repos steht unter der [AGPL-3.0](LICENSE), wie PokeRogue selbst. Die Spielgrafiken stehen
+groesstenteils unter CC-BY-NC-SA-4.0 (siehe PokeRogue-Repo); Pokemon ist eine Marke von Nintendo, Game Freak und
+The Pokemon Company. Dies ist ein inoffizielles, nicht kommerzielles Projekt ohne Verbindung zu Pagefault Games.
