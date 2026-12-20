@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  1.0.0
+// @version  1.1.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -143,8 +143,8 @@
   const rnd = () => Math.random();
   const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
 
-  function wait(ms) {
-    ap.busyUntil = Date.now() + ms;
+  function wait(t) {
+    ap.busyUntil = Date.now() + ms(t);
   }
 
   function press(handler, button) {
@@ -310,6 +310,11 @@
     for (const b of new Set(run.biomes)) credit("biomes", b, wave);
     if (!won) for (const id of enemies) mem.dangers[id] = (mem.dangers[id] ?? 0) + 1;
 
+    // Kurzer Bericht, woran der Run gescheitert ist (fuer Status und Auswertung)
+    record.team = safe(() => s.getPlayerParty().map(p => `${pname(p)} L${p.level}`), []);
+    record.foes = safe(() => s.getEnemyField().map(p => `${pname(p)} L${p.level}${p.isBoss() ? " Boss" : ""}`), []);
+    record.trainer = safe(() => (s.currentBattle.trainer ? s.currentBattle.trainer.getName?.() ?? "Trainer" : null), null);
+    if (!won) log(`Niederlage gegen ${record.foes.join(" + ")}${record.trainer ? ` (${record.trainer})` : ""}; Team: ${record.team.join(", ")}`);
     adaptParams(wave);
     log(`Run beendet bei Welle ${wave}${won ? " (GEWONNEN!)" : ""}. Runs: ${mem.runs.length}, beste Welle: ${mem.bestWave}`);
     ap.run = null;
@@ -556,7 +561,7 @@
       const myMatch = matchup(me, foes);
       // Der Ersatz steckt den naechsten Treffer ein: nur Pokemon, die das gut aushalten.
       const bench = benchCandidates(s)
-        .filter(c => threatFromAll(c.p, foes) < 0.6)
+        .filter(c => threatFromAll(c.p, foes) < 0.6 && c.p.level >= me.level - 6)
         .map(c => ({ ...c, m: matchup(c.p, foes) }));
       bench.sort((a, b) => b.m - a.m);
       const cand = bench[0];
@@ -607,8 +612,17 @@
     // Ein volles Team ist wichtig: bis 4 Pokemon wird fast alles gefangen, danach nur Staerkere.
     const wanted = party.length < 4 ? bst >= 200 : bst >= Math.min(params.catchMinBst, weakest + 40);
     if (!wanted) return null;
-    const lowRisk = threatTo(me, foe) < 0.6;
-    if (!lowRisk && !(best?.ko)) return null;
+    // Nicht endlos werfen: hoechstens 3 Baelle pro Welle und nur, solange wir sicher stehen
+    if (ap.catchWave !== battle.waveIndex) {
+      ap.catchWave = battle.waveIndex;
+      ap.catchTries = 0;
+    }
+    if (ap.catchTries >= 3 || me.getHpRatio() < 0.5) return null;
+    const top = Math.max(...party.map(p => p.level));
+    if (party.length >= 4 && foe.level < top - 10) return null;
+    const lowRisk = threatTo(me, foe) < 0.35;
+    if (!lowRisk) return null;
+    ap.catchTries++;
     return { command: Command.BALL, cursor: ball, why: `Fangen ${pname(foe)} (BST ${bst})` };
   }
 
@@ -639,30 +653,180 @@
     return party.map((p, i) => ({ p, i })).filter(({ p }) => !filter || safe(() => filter(p) === null, false));
   }
 
-  function bestTargetFor(s, type) {
-    const id = typeId(type);
-    const cands = validTargets(s, type);
-    if (!cands.length) return null;
-    const name = safe(() => type.constructor.name, "");
-    if (/REVIVE|SACRED/.test(id)) return cands.sort((a, b) => b.p.level - a.p.level)[0];
-    if (/POTION|FULL_RESTORE|FULL_HEAL/.test(id)) return cands.sort((a, b) => a.p.getHpRatio() - b.p.getHpRatio())[0];
-    if (/ETHER|ELIXIR|PP_/.test(id)) {
-      return cands.sort((a, b) => minPpRatio(a.p) - minPpRatio(b.p))[0];
+  // Item-Regeln nach Wirkung. Jede Regel liefert Wert (wie gut jetzt) und Ziel-Pokemon.
+  // Grundlage ist die Item-Klasse des Spiels (z. B. AttackTypeBoosterModifierType = Typ-Verstaerker).
+  function className(type) {
+    return safe(() => type.constructor.name, "");
+  }
+
+  /** Braucht das Item ein Ziel-Pokemon? (Klasse erbt von PokemonModifierType) */
+  function isPokemonItem(type) {
+    let p = type && Object.getPrototypeOf(type);
+    while (p && p !== Object.prototype) {
+      if (p.constructor?.name === "PokemonModifierType") return true;
+      p = Object.getPrototypeOf(p);
     }
-    if (/TM_/.test(id) || name.includes("Tm")) {
+    return false;
+  }
+
+  function ranked(s) {
+    // Teammitglieder nach Staerke (Level und Basiswerte), staerkstes zuerst
+    return s
+      .getPlayerParty()
+      .map((p, i) => ({ p, i, power: p.isFainted() ? -1 : p.level * 10 + safe(() => p.species.baseTotal, 300) / 10 }))
+      .sort((a, b) => b.power - a.power);
+  }
+
+  function levelCap(s) {
+    return safe(() => s.getMaxExpLevel(), 9999);
+  }
+
+  function bestAttack(p) {
+    let best = null;
+    for (const { move } of usableMoves(p)) {
+      if (move.category === MoveCategory.STATUS) continue;
+      const v = movePower(p, move);
+      if (!best || v > best.v) best = { move, v };
+    }
+    return best;
+  }
+
+  function offenseStat(p) {
+    return p.getStat(Stat.ATK) >= p.getStat(Stat.SPATK) ? Stat.ATK : Stat.SPATK;
+  }
+
+  /** { value, target } fuer ein angebotenes Item. target = { p, i } oder null (Item ohne Ziel). */
+  function itemRule(s, type) {
+    const id = typeId(type);
+    const cls = className(type);
+    const cands = validTargets(s, type);
+    const order = ranked(s);
+    const rank = c => order.findIndex(o => o.i === c.i);
+    const byRank = list => [...list].sort((a, b) => rank(a) - rank(b));
+    const needsTarget = isPokemonItem(type);
+    const base = ITEM_BASE[id] ?? 6 + (type.tier ?? 0) * 6;
+    const none = { value: -30, target: null };
+    const party = s.getPlayerParty();
+    const cap = levelCap(s);
+
+    // Heilung: Wert nach tatsaechlich fehlenden KP
+    if (cls === "PokemonReviveModifierType" || /SACRED_ASH|REVIVE/.test(id)) {
+      const fainted = byRank(cands.filter(c => c.p.isFainted()));
+      if (!fainted.length && id !== "SACRED_ASH") return none;
+      const n = party.filter(p => p.isFainted()).length;
+      return { value: n ? 30 + n * 8 + (rank(fainted[0] ?? { i: -1 }) === 0 ? 12 : 0) : -10, target: fainted[0] ?? null };
+    }
+    if (cls === "PokemonHpRestoreModifierType" || /POTION|FULL_RESTORE/.test(id)) {
+      const pts = safe(() => type.restorePoints, 0);
+      const pct = safe(() => type.restorePercent, 0);
+      let best = null;
+      for (const c of cands) {
+        if (c.p.isFainted()) continue;
+        const missing = c.p.getMaxHp() - c.p.hp;
+        if (missing <= 0) continue;
+        const healed = Math.min(missing, Math.max(pts, (pct / 100) * c.p.getMaxHp()));
+        const importance = rank(c) === 0 ? 1.4 : rank(c) <= 2 ? 1 : 0.5;
+        const v = (healed / c.p.getMaxHp()) * 45 * importance * (c.p.getHpRatio() < P().healBelow ? 1.3 : 0.7);
+        if (!best || v > best.value) best = { value: v, target: c };
+      }
+      return best ?? { value: -6, target: null };
+    }
+    if (/ETHER|ELIXIR|PP_UP|PP_MAX/.test(id)) {
+      const t = cands.filter(c => !c.p.isFainted()).sort((a, b) => minPpRatio(a.p) - minPpRatio(b.p))[0];
+      if (!t) return none;
+      const low = minPpRatio(t.p);
+      return { value: /PP_UP|PP_MAX/.test(id) ? 3 : low < 0.25 ? 16 : 1, target: t };
+    }
+    if (cls === "PokemonStatusHealModifierType" || id === "FULL_HEAL") {
+      const t = cands.find(c => safe(() => c.p.status?.effect, 0));
+      return t ? { value: 10, target: t } : { value: 0, target: null };
+    }
+
+    // Erfahrung / Level
+    if (cls === "PokemonLevelIncrementModifierType" || id === "RARE_CANDY") {
+      // Bonbon an das staerkste Pokemon, das noch unter der Levelgrenze liegt (sonst verpufft Erfahrung)
+      // Bonbons gleichen die drei Staerksten an: das niedrigste unter ihnen (unter der Levelgrenze) bekommt es.
+      const top3 = byRank(cands.filter(c => !c.p.isFainted())).slice(0, 3).filter(c => c.p.level < cap);
+      const t = top3.sort((a, b) => a.p.level - b.p.level)[0] ?? byRank(cands)[0];
+      return t ? { value: 24, target: t } : none;
+    }
+    if (cls === "AllPokemonLevelIncrementModifierType") return { value: 34, target: null };
+    if (cls === "ExpBoosterModifierType" || cls === "PokemonExpBoosterModifierType") {
+      const t = needsTarget ? byRank(cands)[0] : null;
+      return { value: base, target: t };
+    }
+
+    // Typ-Verstaerker (z. B. Zauberwasser): nur sinnvoll, wenn die staerkste Attacke diesen Typ hat
+    if (cls === "AttackTypeBoosterModifierType") {
+      const mt = safe(() => type.moveType, -1);
+      let best = null;
+      for (const c of byRank(cands)) {
+        const ba = bestAttack(c.p);
+        if (!ba) continue;
+        const r = rank(c);
+        let v = 0;
+        if (ba.move.type === mt) v = r === 0 ? 34 : r === 1 ? 24 : 12;
+        else if (usableMoves(c.p).some(m => m.move.type === mt && m.move.category !== MoveCategory.STATUS)) v = r === 0 ? 12 : 6;
+        if (v && (!best || v > best.value)) best = { value: v, target: c };
+      }
+      return best ?? { value: 1, target: null };
+    }
+    // Vitamine: passender Angriffswert, Initiative oder KP fuer die Besten
+    if (cls === "BaseStatBoosterModifierType") {
+      const st = safe(() => type.stat, -1);
+      let best = null;
+      for (const c of byRank(cands)) {
+        const r = rank(c);
+        const useful = st === offenseStat(c.p) ? 1 : st === Stat.SPD || st === Stat.HP ? 0.8 : 0.45;
+        const v = useful * (r === 0 ? 30 : r === 1 ? 22 : 12);
+        if (!best || v > best.value) best = { value: v, target: c };
+      }
+      return best ?? none;
+    }
+    if (cls === "TempStatStageBoosterModifierType" || id === "DIRE_HIT") {
+      const st = safe(() => type.stat, -1);
+      const top = order[0]?.p;
+      const v = top && (st === offenseStat(top) || st === Stat.SPD) ? 14 : 6;
+      return { value: v, target: null };
+    }
+    if (cls === "BerryModifierType") {
+      const t = byRank(cands)[0];
+      return t ? { value: rank(t) === 0 ? 14 : 9, target: t } : none;
+    }
+    if (cls === "TmModifierType" || /TM_/.test(id)) {
       const moveId = safe(() => type.moveId, null);
-      let bestC = null;
+      let best = null;
       for (const c of cands) {
         const gain = learnGain(c.p, moveId);
-        if (gain > 0 && (!bestC || gain > bestC.gain)) bestC = { ...c, gain };
+        if (gain <= 5) continue;
+        const r = rank(c);
+        const v = Math.min(30, 6 + gain / 3) * (r === 0 ? 1 : r <= 2 ? 0.8 : 0.4);
+        if (!best || v > best.value) best = { value: v, target: c, gain };
       }
-      return bestC;
+      return best ?? { value: -20, target: null };
     }
-    if (/EVOLUTION|FORM_CHANGE/.test(id)) return cands[0];
-    // Halte-Items und Staerkungen an das staerkste passende Teammitglied
-    const top = carry(s);
-    const sorted = cands.sort((a, b) => (b.p === top) - (a.p === top) || b.p.level - a.p.level);
-    return sorted[0];
+    if (cls === "EvolutionItemModifierType" || /EVOLUTION_ITEM/.test(id)) {
+      const t = byRank(cands)[0];
+      return t ? { value: 30 + (rank(t) <= 2 ? 8 : 0), target: t } : none;
+    }
+    if (cls === "AddPokeballModifierType") {
+      const balls = Object.values(s.pokeballCounts ?? {}).reduce((a, b) => a + b, 0);
+      const wantMore = party.length < 6 && safe(() => s.currentBattle.waveIndex, 0) < P().catchUntilWave;
+      return { value: wantMore ? (balls < 5 ? 14 : 5) + (base - 6) * 0.3 : 2, target: null };
+    }
+    if (cls === "DoubleBattleChanceBoosterModifierType" || /LURE/.test(id)) return { value: -5, target: null };
+
+    // Halte-Items (Leftovers, Muschelglocke, Fokusband, Flinkklaue ...) an die Staerksten
+    if (needsTarget) {
+      const t = byRank(cands)[0];
+      if (!t) return none;
+      return { value: base * (rank(t) === 0 ? 1 : rank(t) <= 2 ? 0.85 : 0.5), target: t };
+    }
+    return { value: base, target: null };
+  }
+
+  function bestTargetFor(s, type) {
+    return itemRule(s, type).target;
   }
 
   function minPpRatio(p) {
@@ -673,15 +837,10 @@
     const type = option.type;
     if (!type) return -99;
     const id = typeId(type);
-    const needs = partyNeeds(s);
-    let v = ITEM_BASE[id];
-    if (v === undefined) v = 6 + (type.tier ?? 0) * 6;
-    if (/REVIVE|SACRED/.test(id)) v += needs.fainted.length ? 40 + needs.fainted.length * 6 : -10;
-    if (/POTION|FULL_RESTORE/.test(id)) v += needs.hurt.length ? 18 + needs.hurt.length * 4 : -6;
-    if (/ETHER|ELIXIR/.test(id)) v += needs.lowPp.length ? 14 : -4;
-    if (/POKEBALL|GREAT_BALL|ULTRA_BALL|ROGUE_BALL/.test(id) && s.getPlayerParty().length < 6) v += 8;
-    if (/TM_/.test(id) && !bestTargetFor(s, type)) v = -20;
-    if (safe(() => type.selectFilter, null) && !validTargets(s, type).length) v = -30;
+    let v = itemRule(s, type).value;
+    // Vor Boss-/Rivalenwellen (jede 10.) ist Heilung wichtiger
+    const nextWave = safe(() => s.currentBattle.waveIndex, 0) + 1;
+    if (nextWave % 10 === 0 && /POTION|FULL_RESTORE|REVIVE/.test(id)) v *= 1.3;
     if (!shop) v += learnedBonus("items", id) * P().itemLearnWeight;
     return v;
   }
@@ -696,28 +855,22 @@
     // a) Laden: Heilung/Wiederbeleben kaufen, wenn noetig
     const shop = (h.shopOptionsRows ?? []).flatMap((row, r) => row.map((o, c) => ({ o, r, c })));
     if (st.buys < 4 && shop.length) {
-      const needs = partyNeeds(s);
       let pick = null;
       for (const so of shop) {
         const opt = so.o.modifierTypeOption;
         const cost = opt.cost ?? Infinity;
         if (cost > money * 0.7) continue;
         const id = typeId(opt.type);
-        let want = 0;
-        if (/REVIVE/.test(id) && needs.fainted.length) want = 50 + (id === "MAX_REVIVE" ? 5 : 0);
-        else if (/POTION|FULL_RESTORE/.test(id) && needs.hurt.length) {
-          const worst = needs.hurt.sort((a, b) => a.getHpRatio() - b.getHpRatio())[0];
-          const missing = worst.getMaxHp() - worst.hp;
-          const heal = { POTION: 20, SUPER_POTION: 50, HYPER_POTION: 200, MAX_POTION: 1e9, FULL_RESTORE: 1e9 }[id] ?? 0;
-          want = 20 + Math.min(1, heal / Math.max(1, missing)) * 10 - cost / Math.max(1, money) * 10;
-        } else if (/ETHER|ELIXIR/.test(id) && needs.lowPp.length) want = 15;
-        if (want > 0 && (!pick || want > pick.want)) pick = { ...so, want, id };
+        if (!/POTION|FULL_RESTORE|REVIVE|ETHER|ELIXIR|FULL_HEAL/.test(id)) continue;
+        // Gleiche Item-Regeln wie bei Belohnungen, Preis im Verhaeltnis zum Geld abziehen
+        const want = itemValue(s, opt, { shop: true }) - (cost / Math.max(1, money)) * 12;
+        if (want >= 12 && (!pick || want > pick.want)) pick = { ...so, want, id };
       }
       if (pick) {
         st.buys++;
         const rowCursor = h.shopOptionsRows.length - pick.r + 1;
         const target = bestTargetFor(s, pick.o.modifierTypeOption.type);
-        if (target || !safe(() => pick.o.modifierTypeOption.type.selectFilter, null)) {
+        if (target || !isPokemonItem(pick.o.modifierTypeOption.type)) {
           ap.pendingItem = { type: pick.o.modifierTypeOption.type, target };
           h.setRowCursor(rowCursor);
           h.setCursor(pick.c);
@@ -754,11 +907,11 @@
     }
 
     const type = best.opt.type;
-    const needsTarget = !!safe(() => type.selectFilter, null) || /Pokemon/.test(safe(() => type.constructor.name, ""));
+    const needsTarget = isPokemonItem(type);
     const target = needsTarget ? bestTargetFor(s, type) : null;
     if (needsTarget && !target) {
       // nichts sinnvoll anwendbar: zweitbeste Option oder ueberspringen
-      const alt = scored.find(x => x !== best && x.v > 0 && (!safe(() => x.opt.type.selectFilter, null) || bestTargetFor(s, x.opt.type)));
+      const alt = scored.find(x => x !== best && x.v > 0 && (!isPokemonItem(x.opt.type) || bestTargetFor(s, x.opt.type)));
       if (alt) return pickReward(h, alt, alt.opt.type, bestTargetFor(s, alt.opt.type));
       log("Keine passende Belohnung, ueberspringe");
       press(h, Button.CANCEL);
@@ -807,7 +960,7 @@
 
   /** Wie viel besser wird das Moveset mit der neuen Attacke? (>0 = lernen) */
   function learnGain(p, moveId, moveObj) {
-    const move = moveObj ?? allMovesLookup(moveId);
+    const move = moveObj ?? findMoveObject(moveId);
     if (!move) return 0;
     const set = p.getMoveset().filter(Boolean);
     if (set.some(m => m.moveId === move.id)) return 0;
@@ -974,6 +1127,10 @@
       ap.nudged = false;
       ap.stuckCount = 0;
     }
+    if (now - (ap.lastFastCheck ?? 0) > 3000) {
+      ap.lastFastCheck = now;
+      safe(() => applyFastMode());
+    }
     if (now < ap.busyUntil) return;
     trackProgress(s, phase);
     try {
@@ -1124,7 +1281,7 @@
   function handleTitle(s, phase, h) {
     if (h.blockInput) return false;
     const opts = h.options ?? [];
-    if (!opts.length || Date.now() - ap.lastChange < 1200) return false;
+    if (!opts.length || Date.now() - ap.lastChange < ms(1200)) return false;
     // Reihenfolge: [Weiter], Neues Spiel, Laden, Run-Verlauf, Menue
     const hasContinue = opts.length >= 5;
     if (hasContinue) {
@@ -1140,7 +1297,7 @@
   }
 
   function handleOptionSelect(s, phase, h) {
-    if (h.blockInput || Date.now() - ap.lastChange < 500) return false;
+    if (h.blockInput || Date.now() - ap.lastChange < ms(500)) return false;
     const opts = h.options ?? [];
     if (!opts.length) return false;
     const name = phase?.phaseName;
@@ -1168,7 +1325,7 @@
   }
 
   function handleConfirm(s, phase, h) {
-    if (h.blockInput || Date.now() - ap.lastChange < 400) return false;
+    if (h.blockInput || Date.now() - ap.lastChange < ms(400)) return false;
     const name = phase?.phaseName;
     let yes = true;
     if (name === "CheckSwitchPhase") yes = false;
@@ -1199,7 +1356,7 @@
   }
 
   function handleCommand(s, phase, h) {
-    if (Date.now() - ap.lastChange < 250) return false;
+    if (Date.now() - ap.lastChange < ms(250)) return false;
     const cmd = chooseCommand(s, phase);
     const fieldIndex = phase.getFieldIndex();
     if (cmd.target !== undefined) ap.pendingTarget[fieldIndex] = cmd.target;
@@ -1220,7 +1377,7 @@
   }
 
   function handleTarget(s, phase, h) {
-    if (Date.now() - ap.lastChange < 250) return false;
+    if (Date.now() - ap.lastChange < ms(250)) return false;
     const fieldIndex = safe(() => phase.fieldIndex, 0);
     let target = ap.pendingTarget[fieldIndex];
     const valid = safe(() => h.targets, []) ?? [];
@@ -1232,10 +1389,13 @@
   }
 
   function handleParty(s, phase, h) {
-    if (Date.now() - ap.lastChange < 400) return false;
+    if (Date.now() - ap.lastChange < ms(400)) return false;
     const mode = h.partyUiMode;
     const party = s.getPlayerParty();
     const cb = h.selectCallback;
+    // Ohne Rueckruf ist die Auswahl schon getroffen und das Menue schliesst gerade.
+    // Ein "Zurueck" waere hier falsch (das Spiel springt dann ins Kampfmenue).
+    if (!cb && mode !== PartyUiMode.CHECK) return false;
     const call = (slot, option) => {
       h.selectCallback = null;
       if (typeof h.clearOptions === "function") safe(() => h.clearOptions());
@@ -1309,7 +1469,7 @@
   }
 
   function handleStarterSelect(s, phase, h) {
-    if (Date.now() - ap.lastChange < 2000) return false;
+    if (Date.now() - ap.lastChange < ms(2000)) return false;
     const cb = h.starterSelectCallback;
     if (!cb) return false;
     const team = buildStarterTeam(s, h);
@@ -1328,7 +1488,7 @@
   }
 
   function handleSaveSlot(s, phase, h) {
-    if (Date.now() - ap.lastChange < 2500) return false;
+    if (Date.now() - ap.lastChange < ms(2500)) return false;
     const cb = h.saveSlotSelectCallback;
     if (!cb) return false;
     if (h.uiMode !== SaveSlotUiMode.SAVE) {
@@ -1353,7 +1513,7 @@
   }
 
   function handleMysteryEncounter(s, phase, h) {
-    if (h.blockInput || Date.now() - ap.lastChange < 1500) return false;
+    if (h.blockInput || Date.now() - ap.lastChange < ms(1500)) return false;
     const enc = s.currentBattle?.mysteryEncounter;
     const options = h.encounterOptions ?? [];
     const meets = h.optionsMeetsReqs ?? [];
@@ -1425,9 +1585,101 @@
   // ---------------------------------------------------------------------------
   // Steuerung
   // ---------------------------------------------------------------------------
-  function setTurboSpeed() {
+  // ---------------------------------------------------------------------------
+  // Schnelldurchlauf (nur zur Laufzeit, nichts wird dauerhaft gespeichert)
+  // ---------------------------------------------------------------------------
+  // Spieleinstellungen, die waehrend des Autopiloten gelten. Werte aus src/@types/settings.ts.
+  const FAST_SETTINGS = {
+    general: {
+      gameSpeed: 5, // TURBO
+      expGainsSpeed: 3, // SKIP
+      hpBarSpeed: 3, // SKIP
+      partyExpNotificationMode: 2, // SKIP
+      skipSeenDialogues: true,
+      enableTutorials: false,
+      battleStyle: 1, // SET: keine Wechsel-Frage zu Kampfbeginn
+    },
+    display: { enableMoveAnimations: false, showStatsOnLevelUp: false },
+  };
+  ap.fast = true; // Schnelldurchlauf an/aus
+  ap.timeScale = 4; // zusaetzlicher Zeitraffer fuer Animationen, Texte und Wartezeiten
+
+  /**
+   * Holt das laufende Einstellungs-Objekt des Spiels. Es ist nicht global erreichbar; beim Speichern
+   * meldet das Spiel es aber ueber seinen Event-Bus ("settings/saved"). Dazu wird kurz die
+   * Spielgeschwindigkeit-Taste ausgeloest und die Meldung mitgelesen.
+   */
+  function captureSettings() {
+    if (ap.settingsObj) return ap.settingsObj;
     const s = scene();
-    for (let i = 0; i < 6; i++) safe(() => s.uiInputs.buttonSpeedChange(true));
+    const proto = findEmitterProto(s?.events);
+    if (!proto || !s.uiInputs) return null;
+    const original = proto.emit;
+    let captured = null;
+    proto.emit = function (event, ...args) {
+      if (event === "settings/saved" && args[0]?.general) captured = args[0];
+      return original.call(this, event, ...args);
+    };
+    try {
+      s.uiInputs.buttonSpeedChange(true);
+      s.uiInputs.buttonSpeedChange(false);
+    } catch {}
+    proto.emit = original;
+    if (captured) ap.settingsObj = captured;
+    return captured;
+  }
+
+  function findEmitterProto(obj) {
+    let p = obj && Object.getPrototypeOf(obj);
+    while (p && p !== Object.prototype) {
+      if (Object.hasOwn(p, "emit") && Object.hasOwn(p, "on")) return p;
+      p = Object.getPrototypeOf(p);
+    }
+    return null;
+  }
+
+  function applyFastMode() {
+    const s = scene();
+    const g = game();
+    if (!s || !g) return;
+    const scale = ap.fast ? ap.timeScale : 1;
+    if (s.time && s.time.timeScale !== scale) s.time.timeScale = scale;
+    if (s.tweens && s.tweens.timeScale !== scale) s.tweens.timeScale = scale;
+    if (g.anims && g.anims.globalTimeScale !== scale) g.anims.globalTimeScale = scale;
+    const st = captureSettings();
+    if (!st) return;
+    if (ap.fast) {
+      if (!ap.savedSettings) {
+        ap.savedSettings = {};
+        for (const [cat, vals] of Object.entries(FAST_SETTINGS)) {
+          ap.savedSettings[cat] = {};
+          for (const k of Object.keys(vals)) ap.savedSettings[cat][k] = st[cat]?.[k];
+        }
+        if (g.sound) ap.savedMute = g.sound.mute;
+      }
+      for (const [cat, vals] of Object.entries(FAST_SETTINGS)) Object.assign(st[cat], vals);
+      if (g.sound) g.sound.mute = true;
+    } else {
+      restoreSettings();
+    }
+  }
+
+  function restoreSettings() {
+    const s = scene();
+    const g = game();
+    if (s?.time) s.time.timeScale = 1;
+    if (s?.tweens) s.tweens.timeScale = 1;
+    if (g?.anims) g.anims.globalTimeScale = 1;
+    if (ap.settingsObj && ap.savedSettings) {
+      for (const [cat, vals] of Object.entries(ap.savedSettings)) Object.assign(ap.settingsObj[cat], vals);
+    }
+    if (g?.sound && ap.savedMute !== undefined) g.sound.mute = ap.savedMute;
+    ap.savedSettings = null;
+  }
+
+  /** Wartezeit des Autopiloten, im Schnelldurchlauf verkuerzt. */
+  function ms(x) {
+    return ap.fast ? Math.max(60, Math.round(x / ap.timeScale)) : x;
   }
 
   ap.start = async () => {
@@ -1440,8 +1692,8 @@
     ap.running = true;
     ap.stopReason = "";
     ap.lastChange = Date.now();
-    if (ap.turbo !== false) setTurboSpeed();
-    ap.timer = setInterval(tick, 120);
+    applyFastMode();
+    ap.timer = setInterval(tick, 100);
     log(`Autopilot gestartet (Strategie: ${JSON.stringify(roundParams(P()))})`);
     return true;
   };
@@ -1453,6 +1705,7 @@
     const was = ap.running;
     ap.running = false;
     ap.stopReason = reason;
+    restoreSettings();
     if (was) {
       log(`Autopilot gestoppt${reason ? `: ${reason}` : ""}`);
       saveMemory();
@@ -1462,6 +1715,12 @@
   };
 
   ap.toggle = () => (ap.running ? ap.stop() : ap.start());
+  ap.setFast = (on, scale) => {
+    ap.fast = !!on;
+    if (scale) ap.timeScale = clamp(Number(scale) || 1, 1, 10);
+    if (ap.running) applyFastMode();
+    log(`Schnelldurchlauf ${ap.fast ? `an (x${ap.timeScale})` : "aus"}`);
+  };
   ap.statusLine = statusLine;
   ap.destroyOverlay = destroyOverlay;
   ap.saveMemory = saveMemory;
