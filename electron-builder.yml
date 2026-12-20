@@ -31,4 +31,4 @@ publish:
   owner: Bernouillle
   repo: pokerogue-desktop
   private: true
-  releaseType: release
+  releaseType: draft

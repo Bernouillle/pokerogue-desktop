@@ -125,7 +125,22 @@ jobs:
             smoke.png
           if-no-files-found: ignore
 
-      - name: Installer bauen und als Release veroeffentlichen
+      - name: Installer bauen und als Entwurf hochladen
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx electron-builder --win --publish always
+
+      - name: Entwurf veroeffentlichen (erst jetzt sieht die App das Update)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          game=$(node -p "require('./pokerogue/package.json').version")
+          id=$(gh api "repos/${{ github.repository }}/releases?per_page=20" --jq ".[] | select(.draft and .tag_name == \"v${version}\") | .id" | head -n1)
+          if [ -z "$id" ]; then echo "Kein Entwurf fuer v${version} gefunden"; exit 1; fi
+          gh api -X PATCH "repos/${{ github.repository }}/releases/${id}" \
+            -F draft=false \
+            -f target_commitish="${{ needs.check.outputs.sha }}" \
+            -f name="PokeRogue Desktop ${version}" \
+            -f body="Enthaelt PokeRogue ${game} (${GITHUB_SHA::7}). Rauchtest bestanden."
