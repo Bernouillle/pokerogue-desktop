@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  1.1.0
+// @version  1.2.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.1.0";
+  const VERSION = "1.2.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -192,6 +192,8 @@
       encounters: {}, // "encounterType:option" -> { n, sum }
       biomes: {}, // name -> { n, sum }
       dangers: {}, // gegnerische speciesId -> Anzahl K.O. / Run-Ende
+      leads: {}, // speciesId des Anfuehrers -> { n, sum }
+      carries: {}, // speciesId als Hauptträger -> { n, sum } (Welle beim Rollenende)
     };
   }
 
@@ -300,6 +302,9 @@
     mem.bestWave = Math.max(mem.bestWave, wave);
 
     for (const id of new Set(run.starters)) credit("starters", id, wave);
+    if (run.lead) credit("leads", run.lead, wave);
+    const lastCarry = safe(() => carryOf(s), null);
+    if (lastCarry) credit("carries", spKey(lastCarry), wave);
     for (const id of new Set(run.items)) credit("items", id, wave);
     for (const e of run.encounters) {
       // Endete der Run kurz nach dem Encounter, war die Wahl vermutlich schuld: stark abwerten.
@@ -547,6 +552,8 @@
     const threat = threatFromAll(me, foes);
     const foeFirst = foes.some(f => !movesFirst(me, f, best?.move ?? { priority: 0 }));
     const canKoFirst = best?.ko && !foeFirst;
+    noteCarryTurn(s, me, best, threat);
+    safe(() => noteBossTypes(s, foes), null);
 
     // 3) Wechseln, wenn wir vorher umfallen und ein Ersatz deutlich besser steht
     if (ap.switchWave !== battle.waveIndex) {
@@ -586,6 +593,30 @@
           return { command: Command.FIGHT, cursor: m.index, target: me.getBattlerIndex(), why: `Boost ${moveName(m.move)}` };
         }
       }
+    }
+
+    // 5) Selbst heilen, wenn wir niedrig stehen und den naechsten Treffer sicher ueberleben
+    if (!canKoFirst && me.getHpRatio() < 0.45 && threat < 0.5) {
+      const heal = moves.find(m => m.move.category === MoveCategory.STATUS && hasAttr(m.move, "HealAttr") && !hasAttr(m.move, "HealOnAllyAttr"));
+      if (heal) return { command: Command.FIGHT, cursor: heal.index, target: me.getBattlerIndex(), why: `Heilung ${moveName(heal.move)}` };
+    }
+
+    // 6) Starke Gegner (Boss, Trainer-Ass) mit Schlaf/Paralyse/Verbrennung/Gift schwaechen
+    const tough = foes.find(f => (safe(() => f.isBoss(), false) || (best && best.score < 0.4)) && !f.status);
+    if (tough && !canKoFirst && threat < 0.45 && foes.length === 1) {
+      let pick = null;
+      for (const m of moves) {
+        if (m.move.category !== MoveCategory.STATUS) continue;
+        const attr = safe(() => m.move.getAttrs("StatusEffectAttr").find(a => !a.selfTarget), null);
+        if (!attr) continue;
+        const prio = { 4: 3, 3: 2.5, 6: 2, 2: 1.8, 1: 1.2 }[attr.effect] ?? 0; // SLEEP, PARALYSIS, BURN, TOXIC, POISON
+        if (attr.effect === 6 && offenseStat(tough) !== Stat.ATK) continue; // Verbrennung nur gegen physische Angreifer
+        if (!safe(() => tough.canSetStatus(attr.effect, true, false, me), false)) continue;
+        if (safe(() => tough.getMoveEffectiveness(me, m.move, !tough.waveData.abilityRevealed, true), 1) === 0) continue;
+        const v = prio * accuracyOf(m.move);
+        if (v >= 1.5 && (!pick || v > pick.v)) pick = { ...m, v };
+      }
+      if (pick) return { command: Command.FIGHT, cursor: pick.index, target: tough.getBattlerIndex(), why: `Status ${moveName(pick.move)} auf ${pname(tough)}` };
     }
 
     if (best) {
@@ -641,8 +672,74 @@
     return { party, fainted, hurt, lowPp };
   }
 
+  /**
+   * Der Anfuehrer (Carry) des Runs: das erste Pokemon des Teams (der staerkste Starter).
+   * Er bekommt Bonbons, Erfahrung und die besten Items und bleibt moeglichst im Kampf.
+   */
+  function carryOf(s) {
+    const party = s.getPlayerParty();
+    const run = ensureRun();
+    let c = run.carryPid != null ? party.find(p => p.id === run.carryPid) : null;
+    if (!c && party.length) {
+      c = party[0];
+      run.carryPid = c.id;
+    }
+    return c ?? null;
+  }
+
+  /** Kampfwert eines Pokemon fuer die Carry-Rolle (Level zaehlt am meisten). */
+  function carryValue(p) {
+    return p.level * 10 + safe(() => p.species.baseTotal, 300) / 10;
+  }
+
+  /** Leistung des Carry im aktuellen Kampf mitschreiben (Anteil Gegner-HP pro Zug, Bedrohung). */
+  function noteCarryTurn(s, me, best, threat) {
+    if (me !== carryOf(s)) return;
+    const st = (ensureRun().carryStats ||= { turns: 0, off: 0, threat: 0, faints: [], since: 0 });
+    st.turns++;
+    st.off += Math.min(1.5, Math.max(0, best?.score ?? 0));
+    st.threat += Math.min(2, threat);
+  }
+
+  /**
+   * Hauptträger rotieren: Wenn der Carry in seiner Rolle versagt (faellt oft um, macht wenig Schaden)
+   * und ein anderes Teammitglied staerker dasteht, uebernimmt dieses. Der alte Carry bleibt im Team
+   * und kann spaeter auf anderer Position glaenzen.
+   */
+  function reviewCarry(s, wave) {
+    const run = ensureRun();
+    const c = carryOf(s);
+    if (!c) return;
+    const st = (run.carryStats ||= { turns: 0, off: 0, threat: 0, faints: [], since: wave });
+    st.faints = st.faints.filter(w => w > wave - 12);
+    if (wave - (st.since ?? 0) < 4 || wave < 6) return;
+    const avgOff = st.turns ? st.off / st.turns : 1;
+    const avgThreat = st.turns ? st.threat / st.turns : 0;
+    const failing =
+      (st.faints.length >= 2 && avgOff < 0.6) || (st.faints.length >= 3) || (st.turns >= 6 && avgOff < 0.3) || (st.turns >= 6 && avgThreat > 0.9 && avgOff < 0.7);
+    const party = s.getPlayerParty().filter(p => p !== c && !p.isFainted());
+    const best = party.sort((a, b) => carryValue(b) - carryValue(a))[0];
+    if (!best) return;
+    const margin = failing ? 0 : 60; // klar besser -> auch ohne Versagen wechseln
+    const ok = best.level >= c.level - (failing ? 4 : 0) && carryValue(best) - carryValue(c) >= margin;
+    if (!ok) return;
+    const why = failing
+      ? `${st.faints.length}x K.O., Schaden ${Math.round(avgOff * 100)}%/Zug, Bedrohung ${Math.round(avgThreat * 100)}%`
+      : "Ersatz deutlich staerker";
+    log(`Hauptträger-Wechsel: ${c.name} (L${c.level}) -> ${best.name} (L${best.level}) (${why})`);
+    credit("carries", spKey(c), wave);
+    run.carryPid = best.id;
+    run.carryStats = { turns: 0, off: 0, threat: 0, faints: [], since: wave };
+    ap.memoryDirty = true;
+  }
+
+  function spKey(p) {
+    return safe(() => p.species.getRootSpeciesId?.() ?? p.species.speciesId, 0);
+  }
+
   function carry(s) {
-    // Staerkstes Teammitglied (fuer Halte-Items, Bonbons ...)
+    const c = carryOf(s);
+    if (c && !c.isFainted()) return c;
     const party = s.getPlayerParty().filter(p => !p.isFainted());
     return party.sort((a, b) => b.level * 10 + b.species.baseTotal / 10 - (a.level * 10 + a.species.baseTotal / 10))[0];
   }
@@ -673,7 +770,7 @@
     // Teammitglieder nach Staerke (Level und Basiswerte), staerkstes zuerst
     return s
       .getPlayerParty()
-      .map((p, i) => ({ p, i, power: p.isFainted() ? -1 : p.level * 10 + safe(() => p.species.baseTotal, 300) / 10 }))
+      .map((p, i) => ({ p, i, power: (p === carryOf(s) ? 10000 : 0) + (p.isFainted() ? -1 : p.level * 10 + safe(() => p.species.baseTotal, 300) / 10) }))
       .sort((a, b) => b.power - a.power);
   }
 
@@ -746,8 +843,10 @@
     if (cls === "PokemonLevelIncrementModifierType" || id === "RARE_CANDY") {
       // Bonbon an das staerkste Pokemon, das noch unter der Levelgrenze liegt (sonst verpufft Erfahrung)
       // Bonbons gleichen die drei Staerksten an: das niedrigste unter ihnen (unter der Levelgrenze) bekommt es.
-      const top3 = byRank(cands.filter(c => !c.p.isFainted())).slice(0, 3).filter(c => c.p.level < cap);
-      const t = top3.sort((a, b) => a.p.level - b.p.level)[0] ?? byRank(cands)[0];
+      // Bonbons gehen an den Anfuehrer (Dominiks Erfahrung: er muss fuer den Boss bei Welle 25 hoch genug sein).
+      // Liegt er weit ueber der Levelgrenze, bekommt das naechststaerkste Pokemon den Bonbon.
+      const ord = byRank(cands.filter(c => !c.p.isFainted()));
+      const t = ord.find(c => c.p.level < cap + 8) ?? ord[0];
       return t ? { value: 24, target: t } : none;
     }
     if (cls === "AllPokemonLevelIncrementModifierType") return { value: 34, target: null };
@@ -937,7 +1036,11 @@
   function movePower(p, move) {
     if (!move) return 0;
     if (move.category === MoveCategory.STATUS) {
-      return selfBoostMove(move) ? 45 : 15;
+      if (selfBoostMove(move)) return 45;
+      const st = safe(() => move.getAttrs("StatusEffectAttr").find(a => !a.selfTarget)?.effect, 0);
+      if (st === 4 || st === 3) return 40 * accuracyOf(move); // Schlaf, Paralyse
+      if (hasAttr(move, "HealAttr")) return 35;
+      return 15;
     }
     const power = Math.max(0, safe(() => move.power, 0)) || 60;
     const stab = safe(() => p.isOfType(move.type), false) ? 1.5 : 1;
@@ -1033,6 +1136,102 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Typentabelle (Attackentyp -> Wirkung auf Verteidigungstyp), Reihenfolge wie PokemonType im Spiel
+  // ---------------------------------------------------------------------------
+  const TYPE_NAMES = ["Normal", "Kampf", "Flug", "Gift", "Boden", "Gestein", "Kaefer", "Geist", "Stahl", "Feuer", "Wasser", "Pflanze", "Elektro", "Psycho", "Eis", "Drache", "Unlicht", "Fee"];
+  const T = Object.fromEntries(TYPE_NAMES.map((n, i) => [n, i]));
+  // [sehr effektiv (x2), nicht sehr effektiv (x0.5), keine Wirkung (x0)]
+  const TYPE_CHART_SRC = {
+    Normal: [[], ["Gestein", "Stahl"], ["Geist"]],
+    Kampf: [["Normal", "Gestein", "Stahl", "Eis", "Unlicht"], ["Flug", "Gift", "Kaefer", "Psycho", "Fee"], ["Geist"]],
+    Flug: [["Kampf", "Kaefer", "Pflanze"], ["Gestein", "Stahl", "Elektro"], []],
+    Gift: [["Pflanze", "Fee"], ["Gift", "Boden", "Gestein", "Geist"], ["Stahl"]],
+    Boden: [["Gift", "Gestein", "Stahl", "Feuer", "Elektro"], ["Kaefer", "Pflanze"], ["Flug"]],
+    Gestein: [["Flug", "Kaefer", "Feuer", "Eis"], ["Kampf", "Boden", "Stahl"], []],
+    Kaefer: [["Pflanze", "Psycho", "Unlicht"], ["Kampf", "Flug", "Gift", "Geist", "Stahl", "Feuer", "Fee"], []],
+    Geist: [["Geist", "Psycho"], ["Unlicht"], ["Normal"]],
+    Stahl: [["Gestein", "Eis", "Fee"], ["Stahl", "Feuer", "Wasser", "Elektro"], []],
+    Feuer: [["Kaefer", "Stahl", "Pflanze", "Eis"], ["Gestein", "Feuer", "Wasser", "Drache"], []],
+    Wasser: [["Boden", "Gestein", "Feuer"], ["Wasser", "Pflanze", "Drache"], []],
+    Pflanze: [["Boden", "Gestein", "Wasser"], ["Flug", "Gift", "Kaefer", "Stahl", "Feuer", "Pflanze", "Drache"], []],
+    Elektro: [["Flug", "Wasser"], ["Pflanze", "Elektro", "Drache"], ["Boden"]],
+    Psycho: [["Kampf", "Gift"], ["Stahl", "Psycho"], ["Unlicht"]],
+    Eis: [["Flug", "Boden", "Pflanze", "Drache"], ["Stahl", "Feuer", "Wasser", "Eis"], []],
+    Drache: [["Drache"], ["Stahl"], ["Fee"]],
+    Unlicht: [["Geist", "Psycho"], ["Kampf", "Unlicht", "Fee"], []],
+    Fee: [["Kampf", "Drache", "Unlicht"], ["Gift", "Stahl", "Feuer"], []],
+  };
+  const TYPE_CHART = TYPE_NAMES.map(atk => {
+    const row = new Array(18).fill(1);
+    const [se, nve, imm] = TYPE_CHART_SRC[atk];
+    for (const d of se) row[T[d]] = 2;
+    for (const d of nve) row[T[d]] = 0.5;
+    for (const d of imm) row[T[d]] = 0;
+    return row;
+  });
+
+  /** Wirkungsfaktor eines Attackentyps gegen ein Pokemon mit den Typen defTypes (0, 0.25 ... 4). */
+  function typeEff(atk, defTypes) {
+    if (atk < 0 || atk > 17) return 1;
+    return defTypes.reduce((m, d) => (d >= 0 && d <= 17 ? m * TYPE_CHART[atk][d] : m), 1);
+  }
+
+  function typesOf(p) {
+    return safe(() => p.getTypes().filter(t => t >= 0 && t <= 17), null) ?? safe(() => [p.species.type1, p.species.type2].filter(t => t != null && t >= 0 && t <= 17), []);
+  }
+
+  /** Typen von Bossen und Trainer-Pokemon mitzaehlen (lernt, welche Typen in Bosskaempfen oft vorkommen). */
+  function noteBossTypes(s, foes) {
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    if (!wave || ap.bossTypeWave === wave) return;
+    const trainer = safe(() => !!s.currentBattle.trainer, false);
+    const bosses = foes.filter(f => safe(() => f.isBoss(), false) || trainer);
+    if (!bosses.length) return;
+    ap.bossTypeWave = wave;
+    const bt = (ap.memory.bossTypes ||= {});
+    for (const f of bosses) for (const t of typesOf(f)) bt[t] = (bt[t] ?? 0) + (safe(() => f.isBoss(), false) ? 2 : 1);
+    ap.memoryDirty = true;
+  }
+
+  /** Gewicht je Typ: 1 + Haeufigkeit bei Bossen (gelernt). */
+  function bossTypeWeights() {
+    const bt = ap.memory?.bossTypes ?? {};
+    const total = Object.values(bt).reduce((a, b) => a + b, 0);
+    // gleichverteilt -> 1; ein Typ mit 15 % aller Boss-Auftritte -> ca. 1,85
+    return TYPE_NAMES.map((_, t) => (total >= 10 ? 0.5 + ((bt[t] ?? 0) / total) * 9 : 1));
+  }
+
+  /**
+   * Bewertung, wie gut ein Team typlich zusammenpasst: viele Gegnertypen sehr effektiv treffen
+   * (eigene Typen = STAB-Attacken), keine gemeinsame Schwaeche, keine doppelten Typen.
+   * Haeufige Boss-Typen zaehlen staerker.
+   */
+  function teamTypeScore(typeLists, w) {
+    let score = 0;
+    const atkTypes = new Set(typeLists.flat());
+    for (let d = 0; d < 18; d++) {
+      let bestEff = 0;
+      for (const a of atkTypes) bestEff = Math.max(bestEff, TYPE_CHART[a][d]);
+      if (bestEff >= 2) score += 3 * w[d];
+      else if (bestEff < 1) score -= 4 * w[d]; // niemand trifft diesen Typ normal
+    }
+    for (let a = 0; a < 18; a++) {
+      let weak = 0;
+      let resist = 0;
+      for (const ts of typeLists) {
+        const e = typeEff(a, ts);
+        if (e > 1) weak++;
+        else if (e < 1) resist++;
+      }
+      if (weak - resist >= 2) score -= (weak - resist - 1) * 4 * w[a];
+    }
+    const counts = {};
+    for (const t of typeLists.flat()) counts[t] = (counts[t] ?? 0) + 1;
+    for (const c of Object.values(counts)) if (c > 1) score -= (c - 1) * 4;
+    return score;
+  }
+
+  // ---------------------------------------------------------------------------
   // Starter-Auswahl
   // ---------------------------------------------------------------------------
   function buildStarterTeam(s, h) {
@@ -1047,22 +1246,58 @@
       const value = cost * 8 + ivSum / 6 + learned + rnd() * 4;
       return { id, cost, value };
     });
-    // Rucksack-Optimierung: bestes Team innerhalb des Punktebudgets (max. 6 Pokemon).
-    // Jedes Mitglied bringt einen Grundwert (mehr Pokemon = mehr Reserven).
+    // Ein starker Anfuehrer (Carry) traegt den Run: zuerst ihn waehlen (doppelt gewichtet,
+    // plus Gelerntes ueber fruehere Anfuehrer), dann den Rest per Rucksack-Optimierung auffuellen.
     const pool = cand.sort((a, b) => b.value - a.value).slice(0, 400);
-    let states = new Map([["0:0", { cost: 0, count: 0, value: 0, picks: [] }]]);
-    for (const c of pool) {
-      const next = new Map(states);
-      for (const st of states.values()) {
-        if (st.count >= 6 || st.cost + c.cost > limit) continue;
-        const ns = { cost: st.cost + c.cost, count: st.count + 1, value: st.value + c.value + 12, picks: [...st.picks, c] };
-        const k = `${ns.cost}:${ns.count}`;
-        if (!next.has(k) || next.get(k).value < ns.value) next.set(k, ns);
-      }
-      states = next;
+    const speciesTypes = new Map();
+    for (const c of safe(() => h.starterContainers, []) ?? []) {
+      const sp = c?.species;
+      if (sp) speciesTypes.set(sp.speciesId, [sp.type1, sp.type2].filter(t => t != null && t >= 0 && t <= 17));
     }
-    const bestTeam = [...states.values()].sort((a, b) => b.value - a.value)[0];
+    const typesFor = id => speciesTypes.get(id) ?? [];
+    const w = bossTypeWeights();
+    const minCost = Math.min(...pool.map(c => c.cost));
+    // Gierig auffuellen: jeweils das Pokemon mit dem besten Wert + Typ-Gewinn fuer das Team,
+    // solange das Budget fuer weitere Mitglieder reicht.
+    const fill = (lead, budget) => {
+      const picks = [];
+      const typeLists = [typesFor(lead.id)];
+      let left = budget;
+      let value = 0;
+      let synergy = teamTypeScore(typeLists, w);
+      while (picks.length < 5) {
+        let bestC = null;
+        for (const c of pool) {
+          if (c.id === lead.id || picks.includes(c) || c.cost > left) continue;
+          const slotsAfter = 4 - picks.length;
+          if (slotsAfter > 0 && left - c.cost < 0) continue;
+          const syn = teamTypeScore([...typeLists, typesFor(c.id)], w);
+          const gain = c.value * 0.5 + 10 + (syn - synergy) * 1.5 - (left - c.cost < minCost && slotsAfter > 0 ? 8 : 0);
+          if (!bestC || gain > bestC.gain) bestC = { c, gain, syn };
+        }
+        if (!bestC || bestC.gain <= 0) break;
+        picks.push(bestC.c);
+        typeLists.push(typesFor(bestC.c.id));
+        left -= bestC.c.cost;
+        value += bestC.gain;
+        synergy = bestC.syn;
+      }
+      return { picks, value };
+    };
+    let bestTeam = null;
+    const leads = [...pool]
+      .filter(c => c.cost <= limit - 1)
+      .map(c => ({ ...c, leadValue: c.value * 2 + learnedBonus("leads", c.id) * 1.5 + learnedBonus("carries", c.id) * 0.75 }))
+      .sort((a, b) => b.leadValue - a.leadValue)
+      .slice(0, 25);
+    for (const lead of leads) {
+      const rest = fill(lead, limit - lead.cost);
+      const total = lead.leadValue + (rest?.value ?? 0);
+      if (!bestTeam || total > bestTeam.total) bestTeam = { total, picks: [lead, ...(rest?.picks ?? [])] };
+    }
     const team = bestTeam?.picks ?? [];
+    ensureRun().lead = team[0]?.id;
+    log(`Team-Typen: ${team.map(c => typesFor(c.id).map(t => TYPE_NAMES[t]).join("/")).join(", ")} (Typ-Wertung ${Math.round(teamTypeScore(team.map(c => typesFor(c.id)), w))})`);
     return team.map(c => makeStarter(s, c.id, h)).filter(Boolean);
   }
 
@@ -1206,8 +1441,17 @@
       const biome = safe(() => s.arena.biomeId, null);
       if (biome !== null && run.biomes.at(-1) !== biome) run.biomes.push(biome);
       if (!run.starters.length) run.starters = s.getPlayerParty().map(p => safe(() => p.species.getRootSpeciesId?.() ?? p.species.speciesId, 0));
+      safe(() => reviewCarry(s, wave), null);
       ap.memory.currentRun = run;
       ap.memoryDirty = true;
+    }
+    const st = ap.run?.carryStats;
+    if (st && wave && st.lastFaint !== wave) {
+      const c = safe(() => carryOf(s), null);
+      if (c && c.hp <= 0) {
+        st.lastFaint = wave;
+        st.faints.push(wave);
+      }
     }
     const name = phase?.phaseName;
     if (name === "GameOverPhase" && ap.lastGameOverPhase !== phase) {
