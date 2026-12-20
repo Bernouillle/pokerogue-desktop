@@ -1,0 +1,1492 @@
+// ==PokeRogueAutopilot==
+// @name     PokeRogue Desktop Autopilot
+// @version  1.0.0
+// @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
+// ==/PokeRogueAutopilot==
+//
+// Spielt einen normalen Classic-Run selbststaendig und lernt von Run zu Run dazu.
+//
+// Diese Datei ist absichtlich eine einzige, eigenstaendige JavaScript-Datei:
+// Sie kann jederzeit durch eine neuere Version ersetzt werden (siehe README, Abschnitt Autopilot).
+// Am Spiel selbst wird nichts veraendert. Der Autopilot liest nur den Spielzustand und
+// "drueckt" dieselben Knoepfe bzw. ruft dieselben Auswahl-Funktionen auf wie ein Mensch.
+//
+// Lerndaten (was hat in frueheren Runs funktioniert) liegen getrennt in lerndaten.json
+// und bleiben beim Austausch dieser Datei erhalten.
+
+(() => {
+  "use strict";
+
+  const VERSION = "1.0.0";
+  const MEMORY_FORMAT = 1;
+
+  if (window.__autopilot?.stop) {
+    window.__autopilot.stop();
+    window.__autopilot.destroyOverlay?.();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Konstanten aus dem PokeRogue-Quellcode (Enums werden beim Bauen eingesetzt und
+  // sind zur Laufzeit nicht sichtbar). Bei einem groesseren Spiel-Update hier pruefen.
+  // ---------------------------------------------------------------------------
+  const Button = { UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, SUBMIT: 4, ACTION: 5, CANCEL: 6 };
+  const Command = { FIGHT: 0, BALL: 1, POKEMON: 2, RUN: 3, TERA: 4 };
+  const Stat = { HP: 0, ATK: 1, DEF: 2, SPATK: 3, SPDEF: 4, SPD: 5 };
+  const MoveCategory = { PHYSICAL: 0, SPECIAL: 1, STATUS: 2 };
+  const MoveTarget = { USER: 0, ALL_NEAR_OTHERS: 4, ALL_OTHERS: 2, NEAR_ALLY: 10, ALLY: 11, USER_AND_ALLIES: 13, USER_SIDE: 15 };
+  const BattleType = { WILD: 0, TRAINER: 1, MYSTERY_ENCOUNTER: 3 };
+  const BattlerIndex = { PLAYER: 0, PLAYER_2: 1, ENEMY: 2, ENEMY_2: 3 };
+  const PartyUiMode = {
+    SWITCH: 0, FAINT_SWITCH: 1, POST_BATTLE_SWITCH: 2, REVIVAL_BLESSING: 3, MODIFIER: 4, MOVE_MODIFIER: 5,
+    TM_MODIFIER: 6, REMEMBER_MOVE_MODIFIER: 7, MODIFIER_TRANSFER: 8, SPLICE: 9, RELEASE: 10, CHECK: 11,
+    SELECT: 12, DISCARD: 13, EVOLUTION_ITEM_MODIFIER: 14, FORM_CHANGE_ITEM_MODIFIER: 15,
+  };
+  const PartyOption = { CANCEL: -1, SEND_OUT: 0, PASS_BATON: 1, REVIVE: 2, APPLY: 3, TEACH: 4, SELECT: 13, MOVE_1: 3000 };
+  const SummaryUiMode = { DEFAULT: 0, LEARN_MOVE: 1 };
+  const SaveSlotUiMode = { LOAD: 0, SAVE: 1 };
+  const PokeballType = { POKEBALL: 0, GREAT_BALL: 1, ULTRA_BALL: 2, ROGUE_BALL: 3, MASTER_BALL: 4 };
+  const MAX_WAVE = 200;
+
+  // ---------------------------------------------------------------------------
+  // Grundwerte der Strategie. Der Lernteil passt "params" nach jedem Run an.
+  // ---------------------------------------------------------------------------
+  const DEFAULT_PARAMS = {
+    switchThreat: 0.9, // wechseln, wenn der Gegner uns zuerst mit >= diesem HP-Anteil trifft ...
+    switchGain: 0.35, // ... und ein Ersatz mindestens so viel besser dasteht
+    setupSafety: 0.3, // Statuswert-Boost nur, wenn der Gegner hoechstens so viel Schaden macht
+    catchMinBst: 400, // Wilde Pokemon ab diesem Basiswert fangen, wenn Platz im Team ist
+    catchUntilWave: 150,
+    healBelow: 0.5, // Heiltraenke kaufen, wenn ein Teammitglied darunter liegt
+    rerollMoneyFactor: 3, // neu wuerfeln, wenn Geld > Faktor * Kosten und alles schlecht ist
+    itemLearnWeight: 1, // Gewicht der gelernten Item-Bewertungen
+  };
+  const PARAM_LIMITS = {
+    switchThreat: [0.5, 1.5], switchGain: [0.1, 0.8], setupSafety: [0.1, 0.6], catchMinBst: [250, 600],
+    catchUntilWave: [20, 190], healBelow: [0.25, 0.8], rerollMoneyFactor: [1.5, 10], itemLearnWeight: [0, 3],
+  };
+
+  const ITEM_BASE = {
+    // Dauerhafte Staerke fuer das Team
+    EXP_SHARE: 34, EXP_BALANCE: 22, EXP_CHARM: 20, SUPER_EXP_CHARM: 28, GOLDEN_EXP_CHARM: 34, LUCKY_EGG: 24, GOLDEN_EGG: 32,
+    LEFTOVERS: 36, SHELL_BELL: 34, FOCUS_BAND: 26, QUICK_CLAW: 22, KINGS_ROCK: 24, SCOPE_LENS: 22, WIDE_LENS: 22,
+    MULTI_LENS: 38, GRIP_CLAW: 14, BATON: 6, SOUL_DEW: 26, LEEK: 10, EVIOLITE: 18, SOOTHE_BELL: 4,
+    BASE_STAT_BOOSTER: 26, ATTACK_TYPE_BOOSTER: 24, SPECIES_STAT_BOOSTER: 14, RARE_SPECIES_STAT_BOOSTER: 18,
+    REVIVER_SEED: 30, WHITE_HERB: 10, MYSTICAL_ROCK: 6, BERRY: 12, HEALING_CHARM: 22, BERRY_POUCH: 18, CANDY_JAR: 12,
+    RARE_CANDY: 22, RARER_CANDY: 34, EVOLUTION_ITEM: 26, RARE_EVOLUTION_ITEM: 30, FORM_CHANGE_ITEM: 8, RARE_FORM_CHANGE_ITEM: 10,
+    AMULET_COIN: 18, GOLDEN_PUNCH: 10, COIN_CASE: 14, LOCK_CAPSULE: 4, MAP: 2, OVAL_CHARM: 4, CATCHING_CHARM: 6,
+    SHINY_CHARM: 4, ABILITY_CHARM: 4, IV_SCANNER: 2, MEGA_BRACELET: 8, DYNAMAX_BAND: 8, TERA_ORB: 2, TERA_SHARD: 2,
+    MINT: 4, TOXIC_ORB: 1, FLAME_ORB: 1, NUGGET: 10, BIG_NUGGET: 14, RELIC_GOLD: 18, GOLDEN_POKEBALL: 30,
+    TEMP_STAT_STAGE_BOOSTER: 6, DIRE_HIT: 6, LURE: 1, SUPER_LURE: 1, MAX_LURE: 1, SUPER_REPEL: 1, MAX_REPEL: 1,
+    POKEBALL: 6, GREAT_BALL: 8, ULTRA_BALL: 10, ROGUE_BALL: 12, MASTER_BALL: 20,
+    TM_COMMON: 8, TM_GREAT: 12, TM_ULTRA: 16, PP_UP: 3, PP_MAX: 4, ETHER: 2, MAX_ETHER: 3, ELIXIR: 3, MAX_ELIXIR: 4,
+    POTION: 3, SUPER_POTION: 4, HYPER_POTION: 5, MAX_POTION: 6, FULL_RESTORE: 7, FULL_HEAL: 2,
+    REVIVE: 3, MAX_REVIVE: 4, SACRED_ASH: 5,
+    // Problematische Ablaeufe meiden
+    MEMORY_MUSHROOM: -50, DNA_SPLICERS: -50, MINI_BLACK_HOLE: 4, VOUCHER: 1, VOUCHER_PLUS: 2, VOUCHER_PREMIUM: 3,
+    EVOLUTION_TRACKER_GIMMIGHOUL: 2,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Zustand
+  // ---------------------------------------------------------------------------
+  const ap = {
+    version: VERSION,
+    running: false,
+    timer: null,
+    busyUntil: 0,
+    lastKey: "",
+    lastChange: Date.now(),
+    lastActionKey: "",
+    sameActionCount: 0,
+    log: [],
+    memory: null,
+    memoryDirty: false,
+    run: null, // aktueller Run (fuer das Lernen)
+    learnMove: new WeakMap(), // Entscheidungen je LearnMovePhase
+    modifierPhaseState: new WeakMap(),
+    turnState: new Map(),
+    pendingTarget: {},
+    pendingItem: null,
+    lastWave: 0,
+    stats: { actions: 0, errors: 0 },
+    stopReason: "",
+  };
+  window.__autopilot = ap;
+
+  // ---------------------------------------------------------------------------
+  // Hilfsfunktionen
+  // ---------------------------------------------------------------------------
+  function log(msg, level = "info") {
+    const line = `${new Date().toLocaleTimeString()} ${msg}`;
+    ap.log.push(line);
+    if (ap.log.length > 300) ap.log.shift();
+    try {
+      window.pokerogueDesktop?.log?.(level, `[Autopilot] ${msg}`);
+    } catch {}
+    console.log(`[AP] ${msg}`);
+    updateOverlay();
+  }
+
+  const game = () => window.__pokerogue?.game;
+  const scene = () => game()?.scene?.getScene("battle");
+  const phaseOf = s => s?.phaseManager?.getCurrentPhase?.();
+  const handlerName = h => h?.constructor?.name ?? "?";
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const safe = (fn, fallback) => {
+    try {
+      const v = fn();
+      return v === undefined ? fallback : v;
+    } catch {
+      return fallback;
+    }
+  };
+  const rnd = () => Math.random();
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+
+  function wait(ms) {
+    ap.busyUntil = Date.now() + ms;
+  }
+
+  function press(handler, button) {
+    ap.stats.actions++;
+    return handler.processInput(button);
+  }
+
+  function selectOption(handler, index) {
+    const opts = handler.options ?? [];
+    const max = handler.maxOptions ?? opts.length;
+    if (index < 0 || index >= opts.length) return false;
+    if (opts.length > max && typeof handler.setScrollCursor === "function") {
+      const scroll = clamp(index - (max - 1), 0, opts.length - max);
+      handler.setScrollCursor(scroll);
+      handler.setCursor(index - scroll);
+    } else {
+      handler.setCursor(index);
+    }
+    return press(handler, Button.ACTION);
+  }
+
+  function pname(p) {
+    return safe(() => p.getNameToRender?.() ?? p.name, "?");
+  }
+
+  function moveName(m) {
+    return safe(() => m.name, String(m?.id));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lerngedaechtnis
+  // ---------------------------------------------------------------------------
+  function freshMemory() {
+    return {
+      format: MEMORY_FORMAT,
+      createdBy: VERSION,
+      runs: [],
+      bestWave: 0,
+      wins: 0,
+      params: { ...DEFAULT_PARAMS },
+      bestParams: { ...DEFAULT_PARAMS },
+      bestParamsScore: 0,
+      starters: {}, // speciesId -> { n, sum }
+      items: {}, // modifierId -> { n, sum }
+      encounters: {}, // "encounterType:option" -> { n, sum }
+      biomes: {}, // name -> { n, sum }
+      dangers: {}, // gegnerische speciesId -> Anzahl K.O. / Run-Ende
+    };
+  }
+
+  async function loadMemory() {
+    let mem = null;
+    try {
+      const raw = await window.pokerogueDesktop?.autopilot?.loadMemory?.();
+      if (raw) mem = JSON.parse(raw);
+    } catch (e) {
+      log(`Lerndaten nicht lesbar, starte neu: ${e.message}`, "warn");
+    }
+    if (!mem && !window.pokerogueDesktop?.autopilot) {
+      try {
+        mem = JSON.parse(localStorage.getItem("pokerogueDesktopAutopilotMemory") || "null");
+      } catch {}
+    }
+    const base = freshMemory();
+    ap.memory = mem && mem.format === MEMORY_FORMAT ? { ...base, ...mem, params: { ...DEFAULT_PARAMS, ...mem.params } } : base;
+    log(`Lerndaten geladen: ${ap.memory.runs.length} Runs, beste Welle ${ap.memory.bestWave}`);
+  }
+
+  async function saveMemory() {
+    if (!ap.memory) return;
+    const raw = JSON.stringify(ap.memory);
+    try {
+      if (window.pokerogueDesktop?.autopilot?.saveMemory) {
+        await window.pokerogueDesktop.autopilot.saveMemory(raw);
+      } else {
+        localStorage.setItem("pokerogueDesktopAutopilotMemory", raw);
+      }
+      ap.memoryDirty = false;
+    } catch (e) {
+      log(`Lerndaten konnten nicht gespeichert werden: ${e.message}`, "warn");
+    }
+  }
+
+  function statAvg(entry, prior = 0, priorN = 2) {
+    if (!entry) return prior;
+    return (entry.sum + prior * priorN) / (entry.n + priorN);
+  }
+
+  function globalAvgWave() {
+    const runs = ap.memory?.runs ?? [];
+    if (runs.length === 0) return 30;
+    const recent = runs.slice(-30);
+    return recent.reduce((a, r) => a + r.wave, 0) / recent.length;
+  }
+
+  /** Gelernter Zusatzwert fuer etwas, das in frueheren Runs genommen wurde (positiv = mit langen Runs verbunden). */
+  function learnedBonus(table, key) {
+    const e = ap.memory?.[table]?.[key];
+    const avg = globalAvgWave();
+    if (!e || e.n === 0) return 2; // leichte Neugier auf Unbekanntes
+    const mean = statAvg(e, avg, 3);
+    const explore = 6 / Math.sqrt(e.n + 1);
+    return (mean - avg) * 0.6 + explore;
+  }
+
+  function newRun(reason) {
+    const p = ap.memory.params;
+    ap.run = {
+      startedAt: Date.now(),
+      reason,
+      starters: [],
+      items: [],
+      encounters: [],
+      biomes: [],
+      faints: [],
+      params: { ...p },
+      wave: 0,
+    };
+  }
+
+  function ensureRun() {
+    if (!ap.run && ap.memory?.currentRun) ap.run = ap.memory.currentRun;
+    if (!ap.run) newRun("fortgesetzt");
+    return ap.run;
+  }
+
+  function credit(table, key, wave) {
+    const t = (ap.memory[table] ||= {});
+    const e = (t[key] ||= { n: 0, sum: 0 });
+    e.n++;
+    e.sum += wave;
+  }
+
+  function finishRun(won) {
+    const s = scene();
+    const run = ensureRun();
+    const wave = won ? MAX_WAVE : (safe(() => s.currentBattle.waveIndex, run.wave) || run.wave);
+    const mem = ap.memory;
+    const enemies = safe(() => s.getEnemyField().map(p => p.species.speciesId), []);
+    const record = {
+      date: new Date().toISOString(),
+      wave,
+      won,
+      starters: run.starters,
+      killers: enemies,
+      biome: safe(() => s.arena.biomeId, null),
+      params: run.params,
+      minutes: Math.round((Date.now() - run.startedAt) / 60000),
+    };
+    mem.runs.push(record);
+    if (mem.runs.length > 500) mem.runs.splice(0, mem.runs.length - 500);
+    if (won) mem.wins++;
+    mem.bestWave = Math.max(mem.bestWave, wave);
+
+    for (const id of new Set(run.starters)) credit("starters", id, wave);
+    for (const id of new Set(run.items)) credit("items", id, wave);
+    for (const key of run.encounters) credit("encounters", key, wave);
+    for (const b of new Set(run.biomes)) credit("biomes", b, wave);
+    if (!won) for (const id of enemies) mem.dangers[id] = (mem.dangers[id] ?? 0) + 1;
+
+    adaptParams(wave);
+    log(`Run beendet bei Welle ${wave}${won ? " (GEWONNEN!)" : ""}. Runs: ${mem.runs.length}, beste Welle: ${mem.bestWave}`);
+    ap.run = null;
+    mem.currentRun = null;
+    saveMemory();
+  }
+
+  /**
+   * Einfache Evolutionsstrategie (1+1): Die besten Parameter werden behalten.
+   * Ein neuer Run probiert leicht veraenderte Werte. Ist er besser als der Durchschnitt
+   * der letzten Runs mit den besten Parametern, werden die neuen Werte uebernommen.
+   */
+  function adaptParams(wave) {
+    const mem = ap.memory;
+    const tried = ap.run?.params ?? mem.params;
+    const bestRuns = mem.runs.filter(r => sameParams(r.params, mem.bestParams)).slice(-5);
+    const bestScore = bestRuns.length ? bestRuns.reduce((a, r) => a + r.wave, 0) / bestRuns.length : mem.bestParamsScore;
+    if (wave > bestScore + 2 || mem.runs.length <= 1) {
+      mem.bestParams = { ...tried };
+      mem.bestParamsScore = wave;
+      log(`Strategie verbessert (Welle ${wave} > ${bestScore.toFixed(1)}), neue Grundwerte uebernommen.`);
+    } else {
+      mem.bestParamsScore = bestScore;
+    }
+    // Naechsten Run mit leicht veraenderten Werten probieren (jeder 3. Run unveraendert zur Kontrolle).
+    const next = { ...mem.bestParams };
+    if (mem.runs.length % 3 !== 0) {
+      for (const [k, [lo, hi]] of Object.entries(PARAM_LIMITS)) {
+        if (rnd() < 0.5) {
+          next[k] = clamp(next[k] + gauss() * (hi - lo) * 0.08, lo, hi);
+          if (k === "catchMinBst" || k === "catchUntilWave") next[k] = Math.round(next[k]);
+        }
+      }
+    }
+    mem.params = next;
+  }
+
+  function sameParams(a, b) {
+    if (!a || !b) return false;
+    return Object.keys(PARAM_LIMITS).every(k => Math.abs((a[k] ?? 0) - (b[k] ?? 0)) < 1e-9);
+  }
+
+  const P = () => ap.memory?.params ?? DEFAULT_PARAMS;
+
+  // ---------------------------------------------------------------------------
+  // Kampfbewertung
+  // ---------------------------------------------------------------------------
+  function usableMoves(p) {
+    const out = [];
+    const moveset = safe(() => p.getMoveset(), []);
+    moveset.forEach((pm, i) => {
+      if (!pm) return;
+      const ok = safe(() => pm.isUsable(p, false, true)[0], true) && safe(() => p.isMoveSelectable(pm.moveId)[0], true);
+      if (ok && pm.getMovePp() - pm.ppUsed > 0) out.push({ index: i, pm, move: pm.getMove() });
+    });
+    return out;
+  }
+
+  function accuracyOf(move) {
+    const acc = safe(() => move.accuracy, 100);
+    return acc < 0 ? 1 : acc / 100;
+  }
+
+  function hitsOf(move) {
+    if (safe(() => move.hasAttr("MultiHitAttr"), false)) {
+      const t = safe(() => move.getAttrs("MultiHitAttr")[0].multiHitType, 0);
+      return t === 1 ? 2 : t === 2 ? 3 : 3.1; // TWO, THREE, sonst 2-5
+    }
+    return 1;
+  }
+
+  /** Erwarteter Schaden (HP) eines Angriffs von source auf target. */
+  function damageOf(source, target, move, { crit = false } = {}) {
+    if (move.category === MoveCategory.STATUS) return 0;
+    const r = safe(
+      () =>
+        target.getAttackDamage({
+          source,
+          move,
+          ignoreAbility: !safe(() => target.waveData.abilityRevealed, true),
+          ignoreSourceAbility: false,
+          ignoreAllyAbility: true,
+          ignoreSourceAllyAbility: false,
+          isCritical: crit,
+          simulated: true,
+        }),
+      null,
+    );
+    if (!r) return 0;
+    return (r.damage ?? 0) * hitsOf(move);
+  }
+
+  function speedOf(p, opponent) {
+    return safe(() => p.getEffectiveStat(Stat.SPD, { opponent }), safe(() => p.getStat(Stat.SPD), 1));
+  }
+
+  function movesFirst(me, foe, move) {
+    const prio = safe(() => move.getPriority?.(me) ?? move.priority, 0) ?? 0;
+    if (prio > 0) return true;
+    if (prio < 0) return false;
+    return speedOf(me, foe) > speedOf(foe, me);
+  }
+
+  /** Staerkster Treffer, den foe gegen target landen kann (Anteil an aktuellen HP). */
+  function threatTo(target, foe) {
+    let best = 0;
+    for (const pm of safe(() => foe.getMoveset(), [])) {
+      if (!pm) continue;
+      const move = safe(() => pm.getMove(), null);
+      if (!move || move.category === MoveCategory.STATUS) continue;
+      const d = damageOf(foe, target, move) * 0.925 * accuracyOf(move);
+      best = Math.max(best, d);
+    }
+    return best / Math.max(1, target.hp);
+  }
+
+  function threatFromAll(target, foes) {
+    return foes.reduce((a, f) => a + threatTo(target, f), 0);
+  }
+
+  function hasAttr(move, name) {
+    return safe(() => move.hasAttr(name), false);
+  }
+
+  function moveScore(me, move, target, foes, ally) {
+    // Liefert Wert in "Anteil Gegner-HP" (1 = Gegner K.O.), mit Abzuegen fuer Risiken.
+    if (move.category === MoveCategory.STATUS) return { score: -1 };
+    const acc = accuracyOf(move);
+    const targets = isSpread(move) ? foes : [target];
+    let score = 0;
+    let ko = false;
+    for (const t of targets) {
+      if (!t) continue;
+      const dmg = damageOf(me, t, move);
+      const minDmg = dmg * 0.85;
+      const frac = Math.min(1, dmg * 0.925 / Math.max(1, t.hp));
+      let s = frac;
+      if (minDmg >= t.hp) {
+        s += 0.6;
+        ko = true;
+      }
+      // Bosse haben Schild-Segmente: Schaden zaehlt trotzdem voll.
+      score += s * acc;
+    }
+    if (ally && hitsAlly(move)) {
+      const dmgAlly = damageOf(me, ally, move);
+      score -= Math.min(1, dmgAlly / Math.max(1, ally.hp)) * 1.2;
+    }
+    if (hasAttr(move, "SacrificialAttr") || hasAttr(move, "SacrificialAttrOnHit")) score -= 1.5;
+    if (hasAttr(move, "RecoilAttr")) score -= 0.1;
+    if (hasAttr(move, "RechargeAttr")) score *= 0.6;
+    if (hasAttr(move, "ChargeAttr") || safe(() => move.is("ChargingAttackMove"), false)) score *= 0.55;
+    if (hasAttr(move, "SelfStatusMove")) score *= 0.9;
+    if (hasAttr(move, "OneHitKOAttr")) score = acc * 1.2;
+    return { score, ko };
+  }
+
+  function isSpread(move) {
+    return [MoveTarget.ALL_NEAR_OTHERS, 6 /* ALL_NEAR_ENEMIES */, 8 /* ALL_ENEMIES */, MoveTarget.ALL_OTHERS].includes(move.moveTarget);
+  }
+
+  function hitsAlly(move) {
+    return [MoveTarget.ALL_NEAR_OTHERS, MoveTarget.ALL_OTHERS].includes(move.moveTarget);
+  }
+
+  function selfBoostMove(move) {
+    if (move.category !== MoveCategory.STATUS) return null;
+    const attrs = safe(() => move.getAttrs("StatStageChangeAttr"), []);
+    const a = attrs.find(x => x.selfTarget && x.stages > 0);
+    if (!a) return null;
+    return a;
+  }
+
+  /** Bewertet, wie gut ein Teammitglied gegen die aktuellen Gegner steht (hoeher = besser). */
+  function matchup(p, foes) {
+    if (!p || p.isFainted()) return -99;
+    let offense = 0;
+    for (const f of foes) {
+      let best = 0;
+      for (const { move } of usableMoves(p)) best = Math.max(best, moveScore(p, move, f, foes, null).score);
+      offense += best;
+    }
+    const threat = threatFromAll(p, foes);
+    const hp = p.getHpRatio();
+    return offense / Math.max(1, foes.length) - threat * 0.8 + hp * 0.3;
+  }
+
+  function benchCandidates(s) {
+    const party = s.getPlayerParty();
+    return party
+      .map((p, i) => ({ p, i }))
+      .filter(({ p }) => p && !p.isFainted() && !safe(() => p.isOnField(), false) && safe(() => p.isAllowedInBattle(), true));
+  }
+
+  function chooseCommand(s, phase) {
+    const fieldIndex = phase.getFieldIndex();
+    const me = phase.getPokemon();
+    const foes = s.getEnemyField().filter(p => p?.isActive(true));
+    const allies = s.getPlayerField().filter(p => p && p !== me && p.isActive(true));
+    const ally = allies[0] ?? null;
+    const battle = s.currentBattle;
+    const params = P();
+    if (!foes.length) return { command: Command.FIGHT, cursor: 0 };
+
+    const tkey = `${battle.waveIndex}:${battle.turn}:${fieldIndex}`;
+    const tstate = ap.turnState.get(tkey) ?? { failed: new Set() };
+    ap.turnState.set(tkey, tstate);
+    if (ap.turnState.size > 50) ap.turnState.delete(ap.turnState.keys().next().value);
+
+    const moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
+
+    // 1) Angriffe bewerten
+    let best = null;
+    for (const m of moves) {
+      for (const t of foes) {
+        const r = moveScore(me, m.move, t, foes, ally);
+        let score = r.score;
+        if (r.ko && movesFirst(me, t, m.move)) score += 0.5;
+        // im Doppelkampf das bedrohlichere Ziel bevorzugen
+        if (foes.length > 1) score += 0.15 * threatFromAll(me, [t]);
+        if (!best || score > best.score) best = { ...m, target: t, score, ko: r.ko };
+        if (isSpread(m.move)) break;
+      }
+    }
+
+    // 2) Fangen (wilde Einzelkaempfe, Platz im Team)
+    const catchCmd = tryCatch(s, foes, me, best);
+    if (catchCmd) return catchCmd;
+
+    const threat = threatFromAll(me, foes);
+    const foeFirst = foes.some(f => !movesFirst(me, f, best?.move ?? { priority: 0 }));
+    const canKoFirst = best?.ko && !foeFirst;
+
+    // 3) Wechseln, wenn wir vorher umfallen und ein Ersatz deutlich besser steht
+    if (ap.switchWave !== battle.waveIndex) {
+      ap.switchWave = battle.waveIndex;
+      ap.switchesThisWave = 0;
+    }
+    const switchedRecently =
+      ap.switchesThisWave >= 2 || ((ap.lastSwitchTurn ?? -9) >= battle.turn - 1 && ap.lastSwitchWave === battle.waveIndex);
+    if (!canKoFirst && !switchedRecently && !safe(() => me.isTrapped([]), false)) {
+      const danger = foeFirst ? threat : threat * 0.6;
+      const dangerBias = foes.some(f => (ap.memory?.dangers?.[f.species.speciesId] ?? 0) >= 2) ? 0.15 : 0;
+      const myMatch = matchup(me, foes);
+      const bench = benchCandidates(s).map(c => ({ ...c, m: matchup(c.p, foes) }));
+      bench.sort((a, b) => b.m - a.m);
+      const cand = bench[0];
+      const useless = !best || best.score < 0.08;
+      if (cand && ((danger >= params.switchThreat - dangerBias && cand.m - myMatch >= params.switchGain) || (useless && cand.m > myMatch + 0.1))) {
+        ap.lastSwitchTurn = battle.turn;
+        ap.switchesThisWave++;
+        ap.lastSwitchWave = battle.waveIndex;
+        log(`Wechsel: ${pname(me)} -> ${pname(cand.p)} (Gefahr ${danger.toFixed(2)}, Vorteil ${(cand.m - myMatch).toFixed(2)})`);
+        return { command: Command.POKEMON, cursor: cand.i };
+      }
+    }
+
+    // 4) Statuswerte erhoehen, wenn es sicher ist
+    if (!canKoFirst && threat < params.setupSafety && foes.length === 1 && me.getHpRatio() > 0.6) {
+      for (const m of moves) {
+        const a = selfBoostMove(m.move);
+        if (!a) continue;
+        const relevant = a.stats.filter(st => [Stat.ATK, Stat.SPATK, Stat.SPD].includes(st));
+        const stages = relevant.map(st => me.getStatStage(st));
+        if (relevant.length && Math.max(...stages) < 2) {
+          return { command: Command.FIGHT, cursor: m.index, target: me.getBattlerIndex(), why: `Boost ${moveName(m.move)}` };
+        }
+      }
+    }
+
+    if (best) {
+      return { command: Command.FIGHT, cursor: best.index, target: best.target.getBattlerIndex(), why: `${moveName(best.move)} (${best.score.toFixed(2)})` };
+    }
+    // Keine verwendbare Attacke: Spiel waehlt Verzweifler
+    return { command: Command.FIGHT, cursor: 0 };
+  }
+
+  function tryCatch(s, foes, me, best) {
+    const battle = s.currentBattle;
+    const params = P();
+    if (battle.battleType !== BattleType.WILD || foes.length !== 1 || battle.double) return null;
+    if (battle.waveIndex > params.catchUntilWave) return null;
+    if (s.getPlayerParty().length >= 6) return null;
+    const foe = foes[0];
+    if (safe(() => foe.isBoss(), false)) return null;
+    const bst = safe(() => foe.species.baseTotal, 0);
+    const counts = s.pokeballCounts ?? {};
+    const ball = [PokeballType.ULTRA_BALL, PokeballType.GREAT_BALL, PokeballType.POKEBALL, PokeballType.ROGUE_BALL].find(b => (counts[b] ?? 0) > 0);
+    if (ball === undefined) return null;
+    const party = s.getPlayerParty();
+    const weakest = Math.min(...party.map(p => safe(() => p.species.baseTotal, 999)));
+    if (bst < params.catchMinBst && !(party.length < 3 && bst >= weakest)) return null;
+    const lowRisk = threatTo(me, foe) < 0.6;
+    if (!lowRisk && !(best?.ko)) return null;
+    return { command: Command.BALL, cursor: ball, why: `Fangen ${pname(foe)} (BST ${bst})` };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Belohnungen
+  // ---------------------------------------------------------------------------
+  function typeId(type) {
+    return safe(() => type.id, "") || safe(() => type.constructor.name, "?");
+  }
+
+  function partyNeeds(s) {
+    const party = s.getPlayerParty();
+    const fainted = party.filter(p => p.isFainted());
+    const hurt = party.filter(p => !p.isFainted() && p.getHpRatio() < P().healBelow);
+    const lowPp = party.filter(p => !p.isFainted() && p.getMoveset().some(m => m && m.getMovePp() - m.ppUsed <= 1));
+    return { party, fainted, hurt, lowPp };
+  }
+
+  function carry(s) {
+    // Staerkstes Teammitglied (fuer Halte-Items, Bonbons ...)
+    const party = s.getPlayerParty().filter(p => !p.isFainted());
+    return party.sort((a, b) => b.level * 10 + b.species.baseTotal / 10 - (a.level * 10 + a.species.baseTotal / 10))[0];
+  }
+
+  function validTargets(s, type) {
+    const party = s.getPlayerParty();
+    const filter = safe(() => type.selectFilter, null);
+    return party.map((p, i) => ({ p, i })).filter(({ p }) => !filter || safe(() => filter(p) === null, false));
+  }
+
+  function bestTargetFor(s, type) {
+    const id = typeId(type);
+    const cands = validTargets(s, type);
+    if (!cands.length) return null;
+    const name = safe(() => type.constructor.name, "");
+    if (/REVIVE|SACRED/.test(id)) return cands.sort((a, b) => b.p.level - a.p.level)[0];
+    if (/POTION|FULL_RESTORE|FULL_HEAL/.test(id)) return cands.sort((a, b) => a.p.getHpRatio() - b.p.getHpRatio())[0];
+    if (/ETHER|ELIXIR|PP_/.test(id)) {
+      return cands.sort((a, b) => minPpRatio(a.p) - minPpRatio(b.p))[0];
+    }
+    if (/TM_/.test(id) || name.includes("Tm")) {
+      const moveId = safe(() => type.moveId, null);
+      let bestC = null;
+      for (const c of cands) {
+        const gain = learnGain(c.p, moveId);
+        if (gain > 0 && (!bestC || gain > bestC.gain)) bestC = { ...c, gain };
+      }
+      return bestC;
+    }
+    if (/EVOLUTION|FORM_CHANGE/.test(id)) return cands[0];
+    // Halte-Items und Staerkungen an das staerkste passende Teammitglied
+    const top = carry(s);
+    const sorted = cands.sort((a, b) => (b.p === top) - (a.p === top) || b.p.level - a.p.level);
+    return sorted[0];
+  }
+
+  function minPpRatio(p) {
+    return Math.min(...p.getMoveset().filter(Boolean).map(m => (m.getMovePp() - m.ppUsed) / Math.max(1, m.getMovePp())));
+  }
+
+  function itemValue(s, option, { shop = false } = {}) {
+    const type = option.type;
+    if (!type) return -99;
+    const id = typeId(type);
+    const needs = partyNeeds(s);
+    let v = ITEM_BASE[id];
+    if (v === undefined) v = 6 + (type.tier ?? 0) * 6;
+    if (/REVIVE|SACRED/.test(id)) v += needs.fainted.length ? 40 + needs.fainted.length * 6 : -10;
+    if (/POTION|FULL_RESTORE/.test(id)) v += needs.hurt.length ? 18 + needs.hurt.length * 4 : -6;
+    if (/ETHER|ELIXIR/.test(id)) v += needs.lowPp.length ? 14 : -4;
+    if (/POKEBALL|GREAT_BALL|ULTRA_BALL|ROGUE_BALL/.test(id) && s.getPlayerParty().length < 6) v += 8;
+    if (/TM_/.test(id) && !bestTargetFor(s, type)) v = -20;
+    if (safe(() => type.selectFilter, null) && !validTargets(s, type).length) v = -30;
+    if (!shop) v += learnedBonus("items", id) * P().itemLearnWeight;
+    return v;
+  }
+
+  function handleModifierSelect(s, phase, h) {
+    if (!h.awaitingActionInput) return false;
+    const key = phase;
+    const st = ap.modifierPhaseState.get(key) ?? { buys: 0, rerolled: 0 };
+    ap.modifierPhaseState.set(key, st);
+    const money = s.money ?? 0;
+
+    // a) Laden: Heilung/Wiederbeleben kaufen, wenn noetig
+    const shop = (h.shopOptionsRows ?? []).flatMap((row, r) => row.map((o, c) => ({ o, r, c })));
+    if (st.buys < 4 && shop.length) {
+      const needs = partyNeeds(s);
+      let pick = null;
+      for (const so of shop) {
+        const opt = so.o.modifierTypeOption;
+        const cost = opt.cost ?? Infinity;
+        if (cost > money * 0.7) continue;
+        const id = typeId(opt.type);
+        let want = 0;
+        if (/REVIVE/.test(id) && needs.fainted.length) want = 50 + (id === "MAX_REVIVE" ? 5 : 0);
+        else if (/POTION|FULL_RESTORE/.test(id) && needs.hurt.length) {
+          const worst = needs.hurt.sort((a, b) => a.getHpRatio() - b.getHpRatio())[0];
+          const missing = worst.getMaxHp() - worst.hp;
+          const heal = { POTION: 20, SUPER_POTION: 50, HYPER_POTION: 200, MAX_POTION: 1e9, FULL_RESTORE: 1e9 }[id] ?? 0;
+          want = 20 + Math.min(1, heal / Math.max(1, missing)) * 10 - cost / Math.max(1, money) * 10;
+        } else if (/ETHER|ELIXIR/.test(id) && needs.lowPp.length) want = 15;
+        if (want > 0 && (!pick || want > pick.want)) pick = { ...so, want, id };
+      }
+      if (pick) {
+        st.buys++;
+        const rowCursor = h.shopOptionsRows.length - pick.r + 1;
+        const target = bestTargetFor(s, pick.o.modifierTypeOption.type);
+        if (target || !safe(() => pick.o.modifierTypeOption.type.selectFilter, null)) {
+          ap.pendingItem = { type: pick.o.modifierTypeOption.type, target };
+          h.setRowCursor(rowCursor);
+          h.setCursor(pick.c);
+          log(`Kaufe ${pick.id} (${pick.o.modifierTypeOption.cost})`);
+          press(h, Button.ACTION);
+          wait(400);
+          return true;
+        }
+      }
+    }
+
+    // b) Belohnung waehlen
+    const opts = (h.options ?? []).map((o, i) => ({ i, opt: o.modifierTypeOption }));
+    if (!opts.length) {
+      // keine Belohnungen (z. B. nach Bosskampf ohne Items): weiter
+      h.setRowCursor(1);
+      h.setCursor(0);
+      press(h, Button.ACTION);
+      return true;
+    }
+    const scored = opts.map(o => ({ ...o, v: itemValue(s, o.opt), id: typeId(o.opt.type) })).sort((a, b) => b.v - a.v);
+    const best = scored[0];
+
+    // c) Neu wuerfeln, wenn alles schwach ist und genug Geld da ist
+    const rerollCost = h.rerollCost ?? safe(() => phase.getRerollCost(s.lockModifierTiers), -1);
+    if (best.v < 10 && st.rerolled < 2 && rerollCost > 0 && money > rerollCost * P().rerollMoneyFactor) {
+      st.rerolled++;
+      log(`Belohnungen schwach (${scored.map(x => x.id).join(", ")}), wuerfle neu fuer ${rerollCost}`);
+      h.setRowCursor(0);
+      h.setCursor(0);
+      press(h, Button.ACTION);
+      wait(500);
+      return true;
+    }
+
+    const type = best.opt.type;
+    const needsTarget = !!safe(() => type.selectFilter, null) || /Pokemon/.test(safe(() => type.constructor.name, ""));
+    const target = needsTarget ? bestTargetFor(s, type) : null;
+    if (needsTarget && !target) {
+      // nichts sinnvoll anwendbar: zweitbeste Option oder ueberspringen
+      const alt = scored.find(x => x !== best && x.v > 0 && (!safe(() => x.opt.type.selectFilter, null) || bestTargetFor(s, x.opt.type)));
+      if (alt) return pickReward(h, alt, alt.opt.type, bestTargetFor(s, alt.opt.type));
+      log("Keine passende Belohnung, ueberspringe");
+      press(h, Button.CANCEL);
+      return true;
+    }
+    return pickReward(h, best, type, target);
+  }
+
+  function pickReward(h, choice, type, target) {
+    ap.pendingItem = { type, target };
+    ensureRun().items.push(choice.id);
+    log(`Belohnung: ${choice.id}${target ? ` -> ${pname(target.p)}` : ""} (Wert ${choice.v.toFixed(1)})`);
+    h.setRowCursor(1);
+    h.setCursor(choice.i);
+    press(h, Button.ACTION);
+    wait(400);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Attacken lernen
+  // ---------------------------------------------------------------------------
+  function movePower(p, move) {
+    if (!move) return 0;
+    if (move.category === MoveCategory.STATUS) {
+      return selfBoostMove(move) ? 45 : 15;
+    }
+    const power = Math.max(0, safe(() => move.power, 0)) || 60;
+    const stab = safe(() => p.isOfType(move.type), false) ? 1.5 : 1;
+    const atk = move.category === MoveCategory.PHYSICAL ? p.getStat(Stat.ATK) : p.getStat(Stat.SPATK);
+    const other = move.category === MoveCategory.PHYSICAL ? p.getStat(Stat.SPATK) : p.getStat(Stat.ATK);
+    const statFactor = atk >= other ? 1 : 0.75;
+    let v = power * stab * accuracyOf(move) * statFactor * hitsOf(move);
+    if (hasAttr(move, "RechargeAttr")) v *= 0.6;
+    if (hasAttr(move, "ChargeAttr") || safe(() => move.is("ChargingAttackMove"), false)) v *= 0.55;
+    if (hasAttr(move, "SacrificialAttr")) v *= 0.2;
+    if (safe(() => move.priority, 0) > 0) v *= 1.15;
+    return v;
+  }
+
+  function allMovesLookup(moveId) {
+    // Die Attacke ueber ein vorhandenes Move-Objekt holen ist nicht moeglich; TM-Typ und
+    // LearnMovePhase bringen ihre Move-Objekte selbst mit. Fallback: null.
+    return ap.moveCache?.get(moveId) ?? null;
+  }
+
+  /** Wie viel besser wird das Moveset mit der neuen Attacke? (>0 = lernen) */
+  function learnGain(p, moveId, moveObj) {
+    const move = moveObj ?? allMovesLookup(moveId);
+    if (!move) return 0;
+    const set = p.getMoveset().filter(Boolean);
+    if (set.some(m => m.moveId === move.id)) return 0;
+    if (set.length < 4) return 1;
+    const values = set.map(m => slotValue(p, m.getMove(), set.map(x => x.getMove())));
+    const worst = Math.min(...values);
+    const newVal = slotValue(p, move, [...set.map(x => x.getMove()), move]);
+    return newVal - worst;
+  }
+
+  function slotValue(p, move, all) {
+    let v = movePower(p, move);
+    // Typabdeckung: gleiche Typen mehrfach sind weniger wert
+    if (move.category !== MoveCategory.STATUS) {
+      const sameType = all.filter(m => m !== move && m.category !== MoveCategory.STATUS && m.type === move.type);
+      if (sameType.some(m => movePower(p, m) >= movePower(p, move))) v *= 0.5;
+    }
+    return v;
+  }
+
+  function worstMoveIndex(p, newMove) {
+    const set = p.getMoveset().filter(Boolean);
+    const all = [...set.map(x => x.getMove()), newMove];
+    let worst = 0;
+    let worstV = Infinity;
+    set.forEach((m, i) => {
+      const v = slotValue(p, m.getMove(), all);
+      if (v < worstV) {
+        worstV = v;
+        worst = i;
+      }
+    });
+    return worst;
+  }
+
+  function learnDecision(phase) {
+    let d = ap.learnMove.get(phase);
+    if (!d) {
+      const p = phase.getPokemon();
+      const move = safe(() => p.scene?.constructor && null, null) ?? null;
+      const moveObj = findMoveObject(phase.moveId);
+      const gain = moveObj ? learnGain(p, phase.moveId, moveObj) : 0;
+      d = { learn: gain > 5, replace: moveObj ? worstMoveIndex(p, moveObj) : 4, confirms: 0 };
+      log(`${pname(p)} ${d.learn ? "lernt" : "lernt nicht"} ${moveObj ? moveName(moveObj) : phase.moveId} (Gewinn ${gain.toFixed(1)})`);
+      ap.learnMove.set(phase, d);
+    }
+    return d;
+  }
+
+  function findMoveObject(moveId) {
+    if (ap.moveCache?.has(moveId)) return ap.moveCache.get(moveId);
+    // Im Summary-Handler steht die neue Attacke; sonst aus den Movesets aller Pokemon suchen.
+    const s = scene();
+    const h = s.ui.getHandler();
+    if (h?.newMove && h.newMove.id === moveId) return h.newMove;
+    for (const p of [...s.getPlayerParty(), ...s.getEnemyParty()]) {
+      for (const m of p.getMoveset()) if (m?.moveId === moveId) return m.getMove();
+    }
+    // Ueber ein temporaeres PokemonMove-Objekt (Klasse vom ersten Moveset)
+    const anyMove = s.getPlayerParty()[0]?.getMoveset()?.[0];
+    if (anyMove) {
+      const Ctor = anyMove.constructor;
+      const m = safe(() => new Ctor(moveId).getMove(), null);
+      if (m) {
+        (ap.moveCache ||= new Map()).set(moveId, m);
+        return m;
+      }
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Starter-Auswahl
+  // ---------------------------------------------------------------------------
+  function buildStarterTeam(s, h) {
+    const gd = s.gameData;
+    const ids = Object.keys(gd.starterData).map(Number).filter(id => safe(() => gd.dexData[id].caughtAttr, 0n));
+    const limit = safe(() => s.gameMode.getStarterValueLimit?.(), null) ?? 10;
+    const cand = ids.map(id => {
+      const cost = safe(() => gd.getSpeciesStarterValue(id), 99);
+      const dex = gd.dexData[id];
+      const ivSum = (dex.ivs ?? []).reduce((a, b) => a + b, 0);
+      const learned = learnedBonus("starters", id);
+      const value = cost * 8 + ivSum / 6 + learned + rnd() * 4;
+      return { id, cost, value };
+    });
+    // Rucksack-Optimierung: bestes Team innerhalb des Punktebudgets (max. 6 Pokemon).
+    // Jedes Mitglied bringt einen Grundwert (mehr Pokemon = mehr Reserven).
+    const pool = cand.sort((a, b) => b.value - a.value).slice(0, 400);
+    let states = new Map([["0:0", { cost: 0, count: 0, value: 0, picks: [] }]]);
+    for (const c of pool) {
+      const next = new Map(states);
+      for (const st of states.values()) {
+        if (st.count >= 6 || st.cost + c.cost > limit) continue;
+        const ns = { cost: st.cost + c.cost, count: st.count + 1, value: st.value + c.value + 12, picks: [...st.picks, c] };
+        const k = `${ns.cost}:${ns.count}`;
+        if (!next.has(k) || next.get(k).value < ns.value) next.set(k, ns);
+      }
+      states = next;
+    }
+    const bestTeam = [...states.values()].sort((a, b) => b.value - a.value)[0];
+    const team = bestTeam?.picks ?? [];
+    return team.map(c => makeStarter(s, c.id, h)).filter(Boolean);
+  }
+
+  function makeStarter(s, id, h) {
+    const gd = s.gameData;
+    const dex = gd.dexData[id];
+    const sd = gd.starterData[id] ?? {};
+    const caught = BigInt(dex.caughtAttr ?? 0);
+    // DexAttr: NON_SHINY=1, SHINY=2, MALE=4, FEMALE=8, DEFAULT_VARIANT=16 ...
+    const female = !(caught & 4n) && !!(caught & 8n);
+    const abilityAttr = sd.abilityAttr ?? 1;
+    const abilityIndex = abilityAttr & 1 ? 0 : abilityAttr & 2 ? 1 : abilityAttr & 4 ? 2 : 0;
+    const natureAttr = BigInt(dex.natureAttr ?? 0);
+    let nature = 0;
+    for (let n = 0; n < 25; n++) {
+      if (natureAttr & (1n << BigInt(n + 1))) {
+        nature = n;
+        break;
+      }
+    }
+    // Standard-Attacken genau so, wie sie die Starterauswahl des Spiels anzeigt.
+    let moveset;
+    if (h) {
+      safe(() => h.setStarter(id, false));
+      const ms = safe(() => h.starterMoveset?.slice(0), null);
+      if (Array.isArray(ms) && ms.length) moveset = ms;
+    }
+    return {
+      speciesId: id,
+      shiny: false,
+      variant: 0,
+      formIndex: 0,
+      female,
+      abilityIndex,
+      passive: !!(sd.passiveAttr & 1 && sd.passiveAttr & 2),
+      nature,
+      moveset,
+      pokerus: safe(() => h.pokerusSpeciesIds.includes(id), false),
+      teraType: undefined,
+      ivs: dex.ivs ?? [15, 15, 15, 15, 15, 15],
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hauptschleife
+  // ---------------------------------------------------------------------------
+  function stateKey(s, phase, h) {
+    return `${phase?.phaseName}|${s.ui.mode}|${handlerName(h)}|${h?.awaitingActionInput ? 1 : 0}|${safe(() => s.currentBattle.waveIndex, 0)}|${safe(() => s.currentBattle.turn, 0)}`;
+  }
+
+  function tick() {
+    if (!ap.running) return;
+    const s = scene();
+    if (!s?.ui || !s.phaseManager) return;
+    const now = Date.now();
+    const phase = phaseOf(s);
+    const h = s.ui.getHandler();
+    const key = stateKey(s, phase, h);
+    if (key !== ap.lastKey) {
+      ap.lastKey = key;
+      ap.lastChange = now;
+      ap.nudged = false;
+      ap.stuckCount = 0;
+    }
+    if (now < ap.busyUntil) return;
+    trackProgress(s, phase);
+    try {
+      const acted = act(s, phase, h);
+      if (acted) {
+        if (ap.lastActionKey === key) ap.sameActionCount++;
+        else ap.sameActionCount = 0;
+        ap.lastActionKey = key;
+        if (ap.sameActionCount > 40) {
+          ap.stuckCount = (ap.stuckCount ?? 0) + 1;
+          log(`Haengt fest bei ${key}, versuche Abbrechen`, "warn");
+          safe(() => press(h, Button.CANCEL));
+          ap.sameActionCount = 0;
+          wait(1500);
+          if (ap.stuckCount >= 3) return recover(`haengt bei ${key}`);
+        }
+      } else if (now - ap.lastChange > 25000 && !ap.nudged) {
+        log(`Keine Aenderung seit 25 s (${key}), druecke Bestaetigen`, "warn");
+        ap.nudged = true;
+        safe(() => press(h, Button.ACTION));
+      }
+      if (now - ap.lastChange > 75000 || (ap.pageErrorAt > ap.lastChange && now - ap.lastChange > 20000)) {
+        return recover(ap.pageErrorAt > ap.lastChange ? "Spielfehler" : `keine Aenderung seit 75 s (${key})`);
+      }
+    } catch (e) {
+      ap.stats.errors++;
+      log(`Fehler: ${e.message} bei ${key}`, "error");
+      console.error(e);
+      wait(1000);
+    }
+    if (ap.memoryDirty && now - (ap.lastSave ?? 0) > 60000) {
+      ap.lastSave = now;
+      saveMemory();
+    }
+    updateOverlay();
+  }
+
+  /**
+   * Notfall: Das Spiel haengt (z. B. nach einem Fehler im Spiel selbst). PokeRogue speichert zu
+   * Beginn jeder Welle, also Seite neu laden und den Run mit "Weiter" fortsetzen.
+   */
+  function recover(reason) {
+    const recent = (ap.recoveries = (ap.recoveries ?? []).filter(t => Date.now() - t < 15 * 60000));
+    if (recent.length >= 4) {
+      ap.stop(`Spiel haengt wiederholt (${reason}). Bitte neu laden (Strg+R).`);
+      return false;
+    }
+    log(`Spiel haengt (${reason}), lade neu und setze den Run fort`, "warn");
+    ap.running = false;
+    if (ap.timer) clearInterval(ap.timer);
+    try {
+      sessionStorage.setItem("pokerogueAutopilotResume", JSON.stringify([...recent, Date.now()]));
+    } catch {}
+    saveMemory().finally(() => location.reload());
+    return true;
+  }
+
+  function onPageError(ev) {
+    const stack = String(ev?.error?.stack ?? ev?.reason?.stack ?? ev?.message ?? "");
+    if (stack.includes("autopilot")) return;
+    ap.pageErrorAt = Date.now();
+    if (ap.running) log(`Fehler im Spiel: ${stack.split("\n")[0].slice(0, 120)}`, "warn");
+  }
+  window.addEventListener("error", onPageError);
+  window.addEventListener("unhandledrejection", onPageError);
+
+  function trackProgress(s, phase) {
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    if (wave && wave !== ap.lastWave) {
+      ap.lastWave = wave;
+      const run = ensureRun();
+      run.wave = wave;
+      const biome = safe(() => s.arena.biomeId, null);
+      if (biome !== null && run.biomes.at(-1) !== biome) run.biomes.push(biome);
+      if (!run.starters.length) run.starters = s.getPlayerParty().map(p => safe(() => p.species.getRootSpeciesId?.() ?? p.species.speciesId, 0));
+      ap.memory.currentRun = run;
+      ap.memoryDirty = true;
+    }
+    const name = phase?.phaseName;
+    if (name === "GameOverPhase" && ap.lastGameOverPhase !== phase) {
+      ap.lastGameOverPhase = phase;
+      const won = !!phase.isVictory;
+      finishRun(won);
+      if (won && ap.stopOnWin !== false) {
+        setTimeout(() => ap.stop("Welle 200 geschafft!"), 0);
+      }
+    }
+  }
+
+  function act(s, phase, h) {
+    const name = phase?.phaseName ?? "";
+    const hn = handlerName(h);
+
+    switch (hn) {
+      case "TitleUiHandler":
+        return handleTitle(s, phase, h);
+      case "CommandUiHandler":
+      case "FightUiHandler":
+        if (name === "CommandPhase") return handleCommand(s, phase, h);
+        return false;
+      case "TargetSelectUiHandler":
+        return handleTarget(s, phase, h);
+      case "ModifierSelectUiHandler":
+        return name === "SelectModifierPhase" ? handleModifierSelect(s, phase, h) : false;
+      case "PartyUiHandler":
+        return handleParty(s, phase, h);
+      case "SummaryUiHandler":
+        return handleSummary(s, phase, h);
+      case "ConfirmUiHandler":
+        return handleConfirm(s, phase, h);
+      case "OptionSelectUiHandler":
+        return handleOptionSelect(s, phase, h);
+      case "StarterSelectUiHandler":
+        return handleStarterSelect(s, phase, h);
+      case "SaveSlotSelectUiHandler":
+        return handleSaveSlot(s, phase, h);
+      case "MysteryEncounterUiHandler":
+        return handleMysteryEncounter(s, phase, h);
+      case "EggSummaryUiHandler":
+      case "RunInfoUiHandler":
+      case "GameStatsUiHandler":
+      case "AchvsUiHandler":
+      case "PokedexPageUiHandler":
+      case "PokedexUiHandler":
+      case "MenuUiHandler":
+        press(h, Button.CANCEL);
+        wait(500);
+        return true;
+      case "BallUiHandler":
+        press(h, Button.CANCEL);
+        return true;
+      default:
+        if (h?.awaitingActionInput) {
+          press(h, Button.ACTION);
+          wait(120);
+          return true;
+        }
+        // Ei-Schluepfen und aehnliche Szenen ohne awaiting-Flag
+        if (hn === "EggHatchSceneUiHandler" && Date.now() - ap.lastChange > 1500) {
+          press(h, Button.ACTION);
+          wait(600);
+          return true;
+        }
+        return false;
+    }
+  }
+
+  function handleTitle(s, phase, h) {
+    if (h.blockInput) return false;
+    const opts = h.options ?? [];
+    if (!opts.length || Date.now() - ap.lastChange < 1200) return false;
+    // Reihenfolge: [Weiter], Neues Spiel, Laden, Run-Verlauf, Menue
+    const hasContinue = opts.length >= 5;
+    if (hasContinue) {
+      log("Setze gespeicherten Run fort");
+      ensureRun();
+    } else {
+      log("Starte neuen Classic-Run");
+      newRun("neu");
+    }
+    selectOption(h, 0);
+    wait(1000);
+    return true;
+  }
+
+  function handleOptionSelect(s, phase, h) {
+    if (h.blockInput || Date.now() - ap.lastChange < 500) return false;
+    const opts = h.options ?? [];
+    if (!opts.length) return false;
+    const name = phase?.phaseName;
+    let idx = 0;
+    if (name === "TitlePhase") idx = 0; // Classic
+    else if (name === "SelectBiomePhase") idx = chooseBiome(opts);
+    else if (name === "AttemptCapturePhase") idx = opts.length - 1; // Team voll: nicht behalten
+    else idx = Math.max(0, opts.findIndex(o => o.selectable !== false));
+    selectOption(h, idx);
+    wait(400);
+    return true;
+  }
+
+  function chooseBiome(opts) {
+    let best = 0;
+    let bestV = -Infinity;
+    opts.forEach((o, i) => {
+      const v = learnedBonus("biomes", String(o.label)) + rnd() * 3;
+      if (v > bestV) {
+        bestV = v;
+        best = i;
+      }
+    });
+    return best;
+  }
+
+  function handleConfirm(s, phase, h) {
+    if (h.blockInput || Date.now() - ap.lastChange < 400) return false;
+    const name = phase?.phaseName;
+    let yes = true;
+    if (name === "CheckSwitchPhase") yes = false;
+    else if (name === "LearnMovePhase") {
+      const d = learnDecision(phase);
+      yes = d.confirms === 0 ? d.learn : true; // 2. Frage: "Nicht mehr versuchen?" -> Ja
+      d.confirms++;
+    } else if (name === "SelectModifierPhase") yes = true; // "Belohnung ueberspringen?"
+    else if (name === "SelectStarterPhase") yes = true;
+    selectOption(h, yes ? 0 : 1);
+    wait(400);
+    return true;
+  }
+
+  function handleSummary(s, phase, h) {
+    if (h.summaryUiMode === SummaryUiMode.LEARN_MOVE && phase?.phaseName === "LearnMovePhase" && h.moveSelectFunction) {
+      const d = learnDecision(phase);
+      const idx = d.learn ? d.replace : 4;
+      const fn = h.moveSelectFunction;
+      h.moveSelectFunction = null;
+      fn(idx);
+      wait(600);
+      return true;
+    }
+    press(h, Button.CANCEL);
+    wait(500);
+    return true;
+  }
+
+  function handleCommand(s, phase, h) {
+    if (Date.now() - ap.lastChange < 250) return false;
+    const cmd = chooseCommand(s, phase);
+    const fieldIndex = phase.getFieldIndex();
+    if (cmd.target !== undefined) ap.pendingTarget[fieldIndex] = cmd.target;
+    if (cmd.why) log(`W${s.currentBattle.waveIndex} T${s.currentBattle.turn} ${pname(phase.getPokemon())}: ${cmd.why}`);
+    let ok;
+    if (cmd.command === Command.FIGHT) ok = phase.handleCommand(Command.FIGHT, cmd.cursor);
+    else if (cmd.command === Command.POKEMON) ok = phase.handleCommand(Command.POKEMON, cmd.cursor, false);
+    else if (cmd.command === Command.BALL) {
+      s.ui.setMode(s.ui.mode); // nichts
+      ok = phase.handleCommand(Command.BALL, cmd.cursor);
+    } else ok = phase.handleCommand(cmd.command, cmd.cursor);
+    if (!ok && cmd.command === Command.FIGHT) {
+      const tkey = `${s.currentBattle.waveIndex}:${s.currentBattle.turn}:${fieldIndex}`;
+      ap.turnState.get(tkey)?.failed.add(cmd.cursor);
+    }
+    wait(300);
+    return true;
+  }
+
+  function handleTarget(s, phase, h) {
+    if (Date.now() - ap.lastChange < 250) return false;
+    const fieldIndex = safe(() => phase.fieldIndex, 0);
+    let target = ap.pendingTarget[fieldIndex];
+    const valid = safe(() => h.targets, []) ?? [];
+    if (target === undefined || (valid.length && !valid.includes(target))) target = valid.find(t => t >= BattlerIndex.ENEMY) ?? valid[0];
+    if (target !== undefined) h.setCursor(target);
+    press(h, Button.ACTION);
+    wait(300);
+    return true;
+  }
+
+  function handleParty(s, phase, h) {
+    if (Date.now() - ap.lastChange < 400) return false;
+    const mode = h.partyUiMode;
+    const party = s.getPlayerParty();
+    const cb = h.selectCallback;
+    const call = (slot, option) => {
+      h.selectCallback = null;
+      if (typeof h.clearOptions === "function") safe(() => h.clearOptions());
+      cb(slot, option);
+      wait(500);
+      return true;
+    };
+
+    if (mode === PartyUiMode.FAINT_SWITCH || mode === PartyUiMode.POST_BATTLE_SWITCH) {
+      if (!cb) return false;
+      const foes = s.getEnemyField().filter(p => p?.isActive(true));
+      const bench = benchCandidates(s).map(c => ({ ...c, m: matchup(c.p, foes) })).sort((a, b) => b.m - a.m);
+      if (!bench.length) return call(6, PartyOption.CANCEL);
+      log(`Schicke ${pname(bench[0].p)} in den Kampf`);
+      return call(bench[0].i, PartyOption.SEND_OUT);
+    }
+    if (mode === PartyUiMode.REVIVAL_BLESSING) {
+      const fainted = party.map((p, i) => ({ p, i })).filter(({ p }) => p.isFainted()).sort((a, b) => b.p.level - a.p.level);
+      if (fainted.length && cb) return call(fainted[0].i, PartyOption.REVIVE);
+    }
+    if (
+      [PartyUiMode.MODIFIER, PartyUiMode.EVOLUTION_ITEM_MODIFIER, PartyUiMode.FORM_CHANGE_ITEM_MODIFIER, PartyUiMode.TM_MODIFIER, PartyUiMode.MOVE_MODIFIER].includes(mode)
+      && cb
+    ) {
+      const pending = ap.pendingItem;
+      ap.pendingItem = null;
+      let target = pending?.target;
+      if (!target || (h.selectFilter && safe(() => h.selectFilter(target.p) !== null, true))) {
+        const fake = { selectFilter: h.selectFilter, id: pending ? typeId(pending.type) : "", moveId: h.tmMoveId };
+        target = bestTargetFor(s, fake);
+      }
+      if (!target) return call(6, PartyOption.CANCEL);
+      if (mode === PartyUiMode.TM_MODIFIER) return call(target.i, PartyOption.TEACH);
+      if (mode === PartyUiMode.MOVE_MODIFIER) {
+        const set = target.p.getMoveset();
+        let mi = 0;
+        let worst = Infinity;
+        set.forEach((m, i) => {
+          if (!m) return;
+          const ok = !h.moveSelectFilter || safe(() => h.moveSelectFilter(m) === null, true);
+          const r = (m.getMovePp() - m.ppUsed) / Math.max(1, m.getMovePp());
+          if (ok && r < worst) {
+            worst = r;
+            mi = i;
+          }
+        });
+        return call(target.i, PartyOption.MOVE_1 + mi);
+      }
+      return call(target.i, PartyOption.APPLY);
+    }
+    if (mode === PartyUiMode.SELECT && cb) {
+      // Mystery Encounter: Pokemon auswaehlen. Standard: das schwaechste gueltige.
+      const valid = party.map((p, i) => ({ p, i })).filter(({ p }) => !h.selectFilter || safe(() => h.selectFilter(p) === null, false));
+      if (valid.length) {
+        valid.sort((a, b) => a.p.level - b.p.level);
+        const pickStrong = ap.meWantsStrong;
+        const c = pickStrong ? valid.at(-1) : valid[0];
+        return call(c.i, PartyOption.SELECT);
+      }
+      return call(6, PartyOption.CANCEL);
+    }
+    if (mode === PartyUiMode.RELEASE && cb) {
+      // Nur wenn das Spiel es verlangt: schwaechstes Teammitglied freilassen
+      const c = party.map((p, i) => ({ p, i })).sort((a, b) => a.p.level * 10 + a.p.species.baseTotal / 10 - (b.p.level * 10 + b.p.species.baseTotal / 10))[0];
+      return call(c.i, 11 /* RELEASE */);
+    }
+    // CHECK, MODIFIER_TRANSFER, SPLICE, ...: verlassen
+    press(h, Button.CANCEL);
+    wait(400);
+    return true;
+  }
+
+  function handleStarterSelect(s, phase, h) {
+    if (Date.now() - ap.lastChange < 2000) return false;
+    const cb = h.starterSelectCallback;
+    if (!cb) return false;
+    const team = buildStarterTeam(s, h);
+    if (!team.length) {
+      log("Keine Starter gefunden", "error");
+      ap.stop("Keine Starter verfuegbar");
+      return false;
+    }
+    ensureRun().starters = team.map(t => t.speciesId);
+    log(`Starter: ${team.map(t => safe(() => s.gameData.dexData[t.speciesId] && t.speciesId, t.speciesId)).join(", ")}`);
+    h.starterSelectCallback = null;
+    s.money = safe(() => s.gameMode.getStartingMoney(), s.money);
+    cb(team);
+    wait(1500);
+    return true;
+  }
+
+  function handleSaveSlot(s, phase, h) {
+    if (Date.now() - ap.lastChange < 2500) return false;
+    const cb = h.saveSlotSelectCallback;
+    if (!cb) return false;
+    if (h.uiMode !== SaveSlotUiMode.SAVE) {
+      press(h, Button.CANCEL);
+      return true;
+    }
+    const slots = h.sessionSlots ?? [];
+    let slot = slots.findIndex(sl => !sl.hasData);
+    if (slot < 0) {
+      ap.stop("Alle 5 Speicherplaetze sind belegt. Bitte einen Platz freimachen.");
+      press(h, Button.CANCEL);
+      return true;
+    }
+    log(`Neuer Run in Speicherplatz ${slot + 1}`);
+    h.saveSlotSelectCallback = null;
+    s.ui.revertMode();
+    s.ui.showText("", { delay: 0 });
+    s.ui.setMode(0 /* MESSAGE */);
+    cb(slot);
+    wait(1500);
+    return true;
+  }
+
+  function handleMysteryEncounter(s, phase, h) {
+    if (h.blockInput || Date.now() - ap.lastChange < 1500) return false;
+    const enc = s.currentBattle?.mysteryEncounter;
+    const options = h.encounterOptions ?? [];
+    const meets = h.optionsMeetsReqs ?? [];
+    const type = safe(() => enc.encounterType, "?");
+    const cands = options
+      .map((o, i) => ({ o, i }))
+      .filter(({ o, i }) => meets[i] !== false || ![2, 3].includes(o.optionMode)); // DISABLED_OR_DEFAULT / DISABLED_OR_SPECIAL
+    if (!cands.length) return false;
+    let best = cands[cands.length - 1];
+    let bestV = -Infinity;
+    for (const c of cands) {
+      const key = `${type}:${c.i}`;
+      const isLast = c.i === options.length - 1;
+      const v = learnedBonus("encounters", key) + (isLast ? 1.5 : 0) + rnd() * 2;
+      if (v > bestV) {
+        bestV = v;
+        best = c;
+      }
+    }
+    ensureRun().encounters.push(`${type}:${best.i}`);
+    ap.meWantsStrong = false;
+    log(`Mystery Encounter ${type}: Option ${best.i + 1}/${options.length}`);
+    h.setCursor(best.i);
+    press(h, Button.ACTION);
+    wait(800);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Anzeige
+  // ---------------------------------------------------------------------------
+  let overlay = null;
+  function ensureOverlay() {
+    if (overlay || !document.body) return overlay;
+    overlay = document.createElement("div");
+    overlay.id = "pokerogue-autopilot-overlay";
+    overlay.style.cssText =
+      "position:fixed;top:6px;left:6px;z-index:99999;font:12px/1.35 Segoe UI,Arial,sans-serif;color:#fff;" +
+      "background:rgba(20,16,36,.78);border:1px solid rgba(255,255,255,.25);border-radius:6px;padding:5px 8px;" +
+      "pointer-events:none;max-width:420px;white-space:pre-line";
+    document.body.appendChild(overlay);
+    return overlay;
+  }
+
+  function statusLine() {
+    const s = scene();
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    const mem = ap.memory;
+    return `Autopilot ${ap.running ? "AN" : "AUS"} (v${VERSION}) | Welle ${wave || "-"} | Runs ${mem?.runs.length ?? 0} | Beste Welle ${mem?.bestWave ?? 0}${mem?.wins ? ` | Siege ${mem.wins}` : ""}`;
+  }
+
+  let lastOverlay = 0;
+  function updateOverlay() {
+    const now = Date.now();
+    if (now - lastOverlay < 400) return;
+    lastOverlay = now;
+    const el = ensureOverlay();
+    if (!el) return;
+    el.style.display = ap.running || ap.stopReason ? "block" : "none";
+    const last = ap.log.slice(-3).map(l => l.slice(0, 110)).join("\n");
+    el.textContent = `${statusLine()}${ap.stopReason ? `\nGestoppt: ${ap.stopReason}` : ""}\n${last}`;
+  }
+
+  function destroyOverlay() {
+    overlay?.remove();
+    overlay = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Steuerung
+  // ---------------------------------------------------------------------------
+  function setTurboSpeed() {
+    const s = scene();
+    for (let i = 0; i < 6; i++) safe(() => s.uiInputs.buttonSpeedChange(true));
+  }
+
+  ap.start = async () => {
+    if (ap.running) return true;
+    if (!scene()) {
+      log("Spiel noch nicht bereit", "warn");
+      return false;
+    }
+    if (!ap.memory) await loadMemory();
+    ap.running = true;
+    ap.stopReason = "";
+    ap.lastChange = Date.now();
+    if (ap.turbo !== false) setTurboSpeed();
+    ap.timer = setInterval(tick, 120);
+    log(`Autopilot gestartet (Strategie: ${JSON.stringify(roundParams(P()))})`);
+    return true;
+  };
+
+  ap.stop = (reason = "") => {
+    if (reason === undefined) reason = "";
+    if (ap.timer) clearInterval(ap.timer);
+    ap.timer = null;
+    const was = ap.running;
+    ap.running = false;
+    ap.stopReason = reason;
+    if (was) {
+      log(`Autopilot gestoppt${reason ? `: ${reason}` : ""}`);
+      saveMemory();
+    }
+    updateOverlay();
+    return true;
+  };
+
+  ap.toggle = () => (ap.running ? ap.stop() : ap.start());
+  ap.statusLine = statusLine;
+  ap.destroyOverlay = destroyOverlay;
+  ap.saveMemory = saveMemory;
+  ap.reloadMemory = async () => {
+    await loadMemory();
+    return true;
+  };
+  ap.status = () => ({
+    version: VERSION,
+    running: ap.running,
+    wave: safe(() => scene().currentBattle.waveIndex, 0),
+    runs: ap.memory?.runs.length ?? 0,
+    bestWave: ap.memory?.bestWave ?? 0,
+    wins: ap.memory?.wins ?? 0,
+    params: ap.memory ? roundParams(P()) : null,
+    log: ap.log.slice(-20),
+  });
+
+  function roundParams(p) {
+    return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, Math.round(v * 100) / 100]));
+  }
+
+  log(`Autopilot v${VERSION} geladen`);
+  let resume = null;
+  try {
+    resume = sessionStorage.getItem("pokerogueAutopilotResume");
+    sessionStorage.removeItem("pokerogueAutopilotResume");
+  } catch {}
+  if (resume) {
+    try {
+      ap.recoveries = JSON.parse(resume);
+    } catch {}
+    log("Setze nach Neuladen fort");
+    ap.start();
+  } else {
+    loadMemory().then(() => updateOverlay());
+  }
+})();

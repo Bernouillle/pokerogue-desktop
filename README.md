@@ -17,10 +17,51 @@ jederzeit ueber **Spiel > Modus wechseln**.
 
 | Modus | Spiel | Spielstand | Bot-Zugang |
 | --- | --- | --- | --- |
-| Offline | eingebauter Build, auch ohne Internet | lokal, mit automatischen Sicherungen | ja (`window.__pokerogue`) |
+| Offline | eingebauter Build, auch ohne Internet | lokal, mit automatischen Sicherungen | ja (Autopilot) |
 | Online | live von pokerogue.net, Anmeldung mit deinem Konto | auf dem pokerogue.net-Server | nein |
 
 Online laeuft in einem eigenen Speicherbereich, Offline-Spielstaende werden davon nicht beruehrt.
+
+## Autopilot
+
+Im **Offline-Modus** kann ein Autopilot den normalen Classic-Run selbststaendig spielen, mit dem Ziel Welle 200.
+Am Spiel selbst wird dafuer nichts veraendert: Der Autopilot ist eine eigene Datei, die den Spielzustand liest und
+dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter, Speicherplatz ...).
+
+- Menue **Autopilot > Starten / Stoppen** oder **F8**. Optional: *Beim Oeffnen automatisch starten*.
+- Oben links zeigt eine kleine Anzeige Welle, Anzahl Runs, beste Welle und die letzten Entscheidungen.
+- Ohne laufenden Run startet er selbst einen neuen Classic-Run, waehlt Starter und einen **freien** Speicherplatz.
+  Sind alle 5 Plaetze belegt, haelt er an. Nach einer Niederlage beginnt er den naechsten Run, nach einem Sieg haelt er an.
+- **Status ...** zeigt gespielte Runs, beste Welle und die aktuellen Strategiewerte.
+
+### Dazulernen
+
+Nach jedem Run wird ausgewertet, was funktioniert hat, und in `lerndaten.json` gespeichert:
+
+- **Starter**: welche Starter in langen Runs dabei waren (bevorzugt diese, probiert aber auch Neues).
+- **Belohnungen**: welche Items mit langen Runs zusammenhaengen.
+- **Mystery Encounter** und **Biome**: welche Wahl sich bewaehrt hat.
+- **Gefaehrliche Gegner**: Pokemon, die Runs beendet haben; gegen sie wird frueher gewechselt.
+- **Strategiewerte** (wann wechseln, wann fangen, wann heilen, wann neu wuerfeln ...): jeder Run probiert leicht
+  veraenderte Werte; was besser abschneidet, wird uebernommen.
+
+Ausserdem waechst mit jedem gefangenen Pokemon die Auswahl an Startern.
+
+### Austauschen und sichern
+
+Alles liegt in `%APPDATA%\PokeRogue Desktop\autopilot\` (Menue *Autopilot-Ordner oeffnen*):
+
+| Datei | Inhalt |
+| --- | --- |
+| `autopilot.js` | optional: eigene/neuere Version des Autopiloten |
+| `lerndaten.json` | das Gelernte (plus `lerndaten.bak.json` als vorige Fassung) |
+
+- **Neue Version einsetzen**: `autopilot.js` in den Ordner legen (oder *Eigene Autopilot-Datei einsetzen ...*), dann
+  *Autopilot-Datei neu laden*. Die eigene Datei wird benutzt, solange ihre `@version` (Kopfzeile) mindestens so neu
+  ist wie die mit der App gelieferte. *Mitgelieferte Version verwenden* schaltet zurueck.
+- Die mitgelieferte Version kommt mit jedem App-Update ([`autopilot/autopilot.js`](autopilot/autopilot.js)).
+- **Lerndaten** exportieren, importieren oder zuruecksetzen ueber das Menue *Autopilot*.
+- **Spielstaende** exportieren oder laden ueber das Menue *Spielstand* (siehe unten).
 
 ## Wie Updates funktionieren
 
@@ -39,7 +80,8 @@ Online laeuft in einem eigenen Speicherbereich, Offline-Spielstaende werden davo
 PokeRogue laeuft im offiziellen App-Modus (`.env.app`): kein Login, alles lokal im Browser-Speicher der App.
 
 - Automatische Sicherungen beim Start, alle 10 Minuten, beim Beenden und vor Updates (die letzten 30 bleiben).
-- Menue **Spielstand**: jetzt sichern, Sicherung wiederherstellen, Sicherungsordner oeffnen
+- Menue **Spielstand**: jetzt sichern, Spielstand als Datei exportieren, Sicherung oder exportierten Spielstand laden,
+  Sicherungsordner oeffnen
   (`%APPDATA%\PokeRogue Desktop\backups`).
 - Einen Spielstand von pokerogue.net uebernehmen: dort *Manage Data > Export Data*, hier *Manage Data > Import Data*.
 
@@ -66,11 +108,13 @@ npm run dist         # Installer lokal nach release/ (nur unter Windows)
 | `src/protocol.js` | Liefert das Spiel ueber `app://pokerogue/` aus |
 | `src/updater.js` | Automatische Updates (electron-updater, GitHub Releases) |
 | `src/backup.js` | Sicherung und Wiederherstellung der Spielstaende |
-| `src/preload.js` | Schmale Schnittstelle `window.pokerogueDesktop` fuer einen spaeteren Bot |
+| `src/preload.js` | Schmale Schnittstelle `window.pokerogueDesktop` (Log, Lerndaten) |
+| `src/autopilot.js` | Laedt die Autopilot-Datei ins Spielfenster, Menue, Lerndaten |
+| `autopilot/autopilot.js` | Der Autopilot selbst (eine austauschbare Datei) |
 | `pokerogue/` | Submodul: PokeRogue, Branch `main` |
 
-Der Haken `window.__pokerogue.game` ist die laufende Phaser-Instanz. Darueber kann spaeter ein Bot die aktive
-Szene lesen (`game.scene.getScene("battle")`).
+Der Haken `window.__pokerogue.game` ist die laufende Phaser-Instanz (eine Zeile, nur fuer den Zugriff, ohne
+Spielaenderung). Darueber liest der Autopilot die aktive Szene (`game.scene.getScene("battle")`).
 
 ## Lizenz
 

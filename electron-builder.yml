@@ -12,6 +12,9 @@ extraResources:
   # Der Offline-Build des Spiels (scripts/build-game.mjs)
   - from: pokerogue/dist
     to: game
+  # Der Autopilot als eigene, austauschbare Datei
+  - from: autopilot
+    to: autopilot
 asar: true
 compression: normal
 win:
