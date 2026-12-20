@@ -54,6 +54,23 @@ function prune() {
   }
 }
 
+/** Aktuellen Spielstand als Datei an einem frei gewaehlten Ort speichern. */
+async function exportBackup(win) {
+  if (!win || win.isDestroyed()) return;
+  const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    title: "Spielstand exportieren",
+    defaultPath: path.join(app.getPath("documents"), `pokerogue-spielstand-${stamp()}.json`),
+    filters: [{ name: "Spielstand", extensions: ["json"] }],
+  });
+  if (canceled || !filePath) return;
+  const json = await win.webContents.executeJavaScript(
+    "JSON.stringify(Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])))",
+    true,
+  );
+  fs.writeFileSync(filePath, JSON.stringify({ createdAt: new Date().toISOString(), reason: "export", localStorage: JSON.parse(json) }));
+  log.info(`Spielstand exportiert: ${filePath}`);
+}
+
 async function restoreBackup(win) {
   const { canceled, filePaths } = await dialog.showOpenDialog(win, {
     title: "Sicherung wiederherstellen",
@@ -86,4 +103,4 @@ async function restoreBackup(win) {
   win.webContents.reloadIgnoringCache();
 }
 
-module.exports = { backupDir, createBackup, restoreBackup };
+module.exports = { backupDir, createBackup, exportBackup, restoreBackup };

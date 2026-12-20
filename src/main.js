@@ -4,9 +4,10 @@ const os = require("node:os");
 const path = require("node:path");
 const log = require("electron-log/main");
 const { START_URL, SCHEME, HOST, registerSchemePrivileges, registerGameProtocol, readBuildInfo } = require("./protocol");
-const { backupDir, createBackup, restoreBackup } = require("./backup");
+const { backupDir, createBackup, exportBackup, restoreBackup } = require("./backup");
 const { loadSettings, saveSettings } = require("./settings");
 const { initUpdater, checkForUpdates } = require("./updater");
+const autopilot = require("./autopilot");
 
 const SMOKE_TEST = process.argv.includes("--smoke-test");
 const BACKUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -159,6 +160,8 @@ function openGame(mode) {
   const win = mainWindow;
 
   if (mode === "offline") {
+    // Autopilot nach jedem Laden der Spielseite einsetzen (startet nur, wenn gewuenscht).
+    autopilot.attach(win, { autostart: () => !!loadSettings().autopilotAutostart });
     // Beim Schliessen einmal den Spielstand sichern, dann wirklich schliessen.
     let closeBackupDone = false;
     win.on("close", event => {
@@ -233,11 +236,20 @@ function buildMenu(mode) {
                 });
               },
             },
-            { label: "Sicherung wiederherstellen ...", click: () => restoreBackup(mainWindow) },
+            { label: "Spielstand exportieren ...", click: () => exportBackup(mainWindow) },
+            { label: "Sicherung / Spielstand laden ...", click: () => restoreBackup(mainWindow) },
             { label: "Sicherungsordner oeffnen", click: () => shell.openPath(backupDir()) },
           ]
         : [{ label: "Online liegt der Spielstand auf pokerogue.net", enabled: false }],
     },
+    ...(offline
+      ? [
+          autopilot.menu(() => mainWindow, {
+            autostart: () => !!loadSettings().autopilotAutostart,
+            setAutostart: on => saveSettings({ autopilotAutostart: on }),
+          }),
+        ]
+      : []),
     {
       label: "Hilfe",
       submenu: [
@@ -275,6 +287,8 @@ function start() {
     const fn = log[level] ?? log.info;
     fn(`[game] ${message}`);
   });
+
+  autopilot.registerIpc();
 
   if (SMOKE_TEST) {
     runSmokeTest();
@@ -341,6 +355,11 @@ function runSmokeTest() {
         true,
       );
       if (state.hook && state.booted && state.scenes.includes("battle")) {
+        // Autopilot-Datei muss sich laden lassen (ohne ihn zu starten).
+        const script = autopilot.resolveScript();
+        await win.webContents.executeJavaScript(`${script.code}\n;void 0;`, true);
+        state.autopilot = await win.webContents.executeJavaScript("window.__autopilot?.version ?? null", true);
+        if (!state.autopilot) return finish(false, { reason: "autopilot not loaded", ...state });
         if (process.env.SMOKE_SCREENSHOT) {
           // Kurz warten, bis der Titelbildschirm gezeichnet ist, dann Bild fuer das CI-Protokoll.
           await new Promise(r => setTimeout(r, 5000));
