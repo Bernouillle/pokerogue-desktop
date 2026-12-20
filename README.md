@@ -18,22 +18,11 @@ mit automatischen Updates fuer App und Spiel. Nur fuer den privaten Gebrauch.
 - Jeder Push auf `main` erzeugt ebenfalls einen Release. Manuell: Actions > Release > *Run workflow*.
 - Der Rauchtest startet die App ohne Fenster und prueft, dass Phaser startet und die Kampfszene laeuft.
   Schlaegt er fehl, wird nichts veroeffentlicht. Ergebnis und Screenshot liegen als Artefakt `smoke-test` am Lauf.
-- Die App prueft beim Start und danach stuendlich auf neue Releases, laedt im Hintergrund und fragt dann nach
-  einem Neustart. Vor jedem Update wird der Spielstand gesichert.
-
-### Einmalig einrichten: Zugangsschluessel fuer Updates
-
-Weil das Repo privat ist, braucht die App einen Nur-Lese-Schluessel, um Releases zu sehen.
-
-1. GitHub > Settings > Developer settings > **Fine-grained personal access tokens** > *Generate new token*.
-2. Repository access: *Only select repositories* > `pokerogue-desktop`.
-3. Permissions: **Contents: Read-only** (sonst nichts). Ablaufdatum nach Wunsch.
-4. Im Repo: Settings > Secrets and variables > Actions > *New repository secret*,
-   Name `UPDATE_READ_TOKEN`, Wert = der Schluessel.
-5. Actions > Release > *Run workflow*. Ab diesem Release funktionieren automatische Updates.
-
-Ohne den Schluessel laeuft die App normal, sucht aber nicht nach Updates. Laeuft der Schluessel ab, einen neuen
-anlegen, Secret ersetzen und die neue Version einmal von Hand installieren.
+- Die App prueft **nur beim Oeffnen** auf ein neues Release, laedt es im Hintergrund und fragt dann nach einem
+  Neustart (sonst wird beim Beenden installiert). Vor jedem Update wird der Spielstand gesichert.
+- Ohne eingebauten Schluessel liest die App die Releases ohne Anmeldung. Das klappt nur, wenn die Releases
+  oeffentlich erreichbar sind. Ist das Repo privat, kann optional das Secret `UPDATE_READ_TOKEN`
+  (Fine-grained Token, nur *Contents: Read-only* auf dieses Repo) gesetzt werden.
 
 ## Spielstaende
 

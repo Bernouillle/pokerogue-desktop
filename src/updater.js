@@ -1,7 +1,8 @@
-// Automatische Updates ueber GitHub Releases des privaten Repos (electron-updater).
-// Prueft beim Start und danach stuendlich, laedt im Hintergrund und installiert
-// beim naechsten Beenden oder nach Rueckfrage sofort. Vor der Installation wird
-// der Spielstand gesichert.
+// Automatische Updates ueber GitHub Releases (electron-updater).
+// Geprueft wird nur einmal beim Oeffnen der App. Ein gefundenes Update wird im
+// Hintergrund geladen und nach Rueckfrage sofort oder beim naechsten Beenden
+// installiert. Vor der Installation wird der Spielstand gesichert.
+// Ohne eingebauten Schluessel liest die App oeffentliche Releases (kein Token noetig).
 
 const { app, dialog } = require("electron");
 const fs = require("node:fs");
@@ -12,7 +13,6 @@ const { createBackup } = require("./backup");
 
 const OWNER = "Bernouillle";
 const REPO = "pokerogue-desktop";
-const CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 let getWindow = () => null;
 let manualCheck = false;
@@ -38,11 +38,11 @@ function initUpdater(windowGetter) {
     return;
   }
   const token = readToken();
-  if (!token) {
-    log.warn("Updater: kein Zugangsschluessel (UPDATE_READ_TOKEN) eingebaut, Updates deaktiviert.");
-    return;
-  }
-  autoUpdater.setFeedURL({ provider: "github", owner: OWNER, repo: REPO, private: true, token });
+  autoUpdater.setFeedURL(
+    token
+      ? { provider: "github", owner: OWNER, repo: REPO, private: true, token }
+      : { provider: "github", owner: OWNER, repo: REPO },
+  );
   enabled = true;
 
   autoUpdater.on("update-available", info => log.info(`Update verfuegbar: ${info.version}`));
@@ -76,8 +76,8 @@ function initUpdater(windowGetter) {
     }
   });
 
-  setTimeout(() => checkForUpdates(false), 10_000);
-  setInterval(() => checkForUpdates(false), CHECK_INTERVAL_MS);
+  // Nur beim Start pruefen, kein regelmaessiges Nachsehen waehrend des Spielens.
+  setTimeout(() => checkForUpdates(false), 3_000);
 }
 
 function checkForUpdates(manual = true) {
@@ -86,7 +86,7 @@ function checkForUpdates(manual = true) {
       dialog.showMessageBox(getWindow(), {
         type: "info",
         message: "Automatische Updates sind in diesem Build nicht aktiv.",
-        detail: app.isPackaged ? "Es wurde kein Zugangsschluessel eingebaut." : "Entwicklungsmodus.",
+        detail: "Entwicklungsmodus.",
       });
     }
     return;
