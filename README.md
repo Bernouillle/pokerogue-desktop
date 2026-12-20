@@ -10,6 +10,18 @@ mit automatischen Updates fuer App und Spiel. Inoffizielles Fanprojekt.
    **Weitere Informationen > Trotzdem ausfuehren**.
 3. Danach aktualisiert sich die App selbst.
 
+## Offline und Online
+
+Beim Start fragt die App, wie du spielen willst. Mit "Auswahl merken" startet sie danach direkt; wechseln geht
+jederzeit ueber **Spiel > Modus wechseln**.
+
+| Modus | Spiel | Spielstand | Bot-Zugang |
+| --- | --- | --- | --- |
+| Offline | eingebauter Build, auch ohne Internet | lokal, mit automatischen Sicherungen | ja (`window.__pokerogue`) |
+| Online | live von pokerogue.net, Anmeldung mit deinem Konto | auf dem pokerogue.net-Server | nein |
+
+Online laeuft in einem eigenen Speicherbereich, Offline-Spielstaende werden davon nicht beruehrt.
+
 ## Wie Updates funktionieren
 
 - Die GitHub Action [`release.yml`](.github/workflows/release.yml) prueft taeglich um 05:00 Uhr, ob PokeRogue

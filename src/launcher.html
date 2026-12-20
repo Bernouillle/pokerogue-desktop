@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'" />
+  <title>PokeRogue Desktop</title>
+  <style>
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #1f1b2e; color: #f2f0f7;
+           display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    p.sub { margin: 0 0 22px; color: #b9b3cc; font-size: 14px; }
+    .modes { display: flex; gap: 16px; }
+    button.mode { width: 230px; padding: 18px; border-radius: 10px; border: 2px solid #4a4266; background: #2a2540;
+                  color: inherit; text-align: left; cursor: pointer; font: inherit; }
+    button.mode:hover, button.mode:focus-visible { border-color: #da3838; outline: none; }
+    button.mode strong { display: block; font-size: 17px; margin-bottom: 6px; }
+    button.mode span { font-size: 13px; color: #b9b3cc; line-height: 1.4; }
+    label { margin-top: 20px; font-size: 13px; color: #b9b3cc; display: flex; gap: 8px; align-items: center; }
+  </style>
+</head>
+<body>
+  <h1>PokeRogue Desktop</h1>
+  <p class="sub">Wie willst du spielen?</p>
+  <div class="modes">
+    <button class="mode" id="offline">
+      <strong>Offline</strong>
+      <span>Ohne Konto, Spielstand nur auf diesem PC. Mit automatischen Sicherungen.</span>
+    </button>
+    <button class="mode" id="online">
+      <strong>Online</strong>
+      <span>Mit deinem pokerogue.net-Konto. Spielstand liegt auf dem Server.</span>
+    </button>
+  </div>
+  <label><input type="checkbox" id="remember" /> Auswahl merken (wechseln im Menue "Spiel")</label>
+  <script>
+    const remember = document.getElementById("remember");
+    window.launcher.settings().then(s => {
+      if (s.mode) document.getElementById(s.mode).focus();
+    });
+    for (const mode of ["offline", "online"]) {
+      document.getElementById(mode).addEventListener("click", () => window.launcher.choose(mode, remember.checked));
+    }
+  </script>
+</body>
+</html>

@@ -5,6 +5,7 @@ const path = require("node:path");
 const log = require("electron-log/main");
 const { START_URL, SCHEME, HOST, registerSchemePrivileges, registerGameProtocol, readBuildInfo } = require("./protocol");
 const { backupDir, createBackup, restoreBackup } = require("./backup");
+const { loadSettings, saveSettings } = require("./settings");
 const { initUpdater, checkForUpdates } = require("./updater");
 
 const SMOKE_TEST = process.argv.includes("--smoke-test");
@@ -43,7 +44,32 @@ if (!SMOKE_TEST && !app.requestSingleInstanceLock()) {
   app.whenReady().then(start);
 }
 
-function createWindow({ show = true } = {}) {
+const ONLINE_URL = "https://pokerogue.net/";
+// Seiten, die im Online-Fenster selbst laufen duerfen (Spiel + Anmeldung). Alles andere oeffnet der Standardbrowser.
+const ONLINE_HOSTS = ["pokerogue.net", "discord.com", "accounts.google.com", "google.com"];
+
+function isOnlineHost(url) {
+  try {
+    const { protocol: proto, hostname } = new URL(url);
+    return proto === "https:" && ONLINE_HOSTS.some(h => hostname === h || hostname.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+function isOfflineUrl(url) {
+  return url.startsWith(`${SCHEME}://${HOST}/`);
+}
+
+function openExternal(url) {
+  if (url.startsWith("https://") || url.startsWith("http://")) {
+    shell.openExternal(url);
+  }
+}
+
+/** @param {"offline" | "online"} mode */
+function createWindow(mode = "offline", { show = true } = {}) {
+  const online = mode === "online";
   const win = new BrowserWindow({
     width: 1280,
     height: 760,
@@ -51,30 +77,38 @@ function createWindow({ show = true } = {}) {
     minHeight: 400,
     show: false,
     backgroundColor: "#000000",
-    title: "PokeRogue",
+    title: online ? "PokeRogue (Online)" : "PokeRogue (Offline)",
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      // Online: eigener Speicherbereich, kein Bot-Zugang. Offline: Bruecke fuer spaeteren Bot.
+      preload: online ? undefined : path.join(__dirname, "preload.js"),
+      partition: online ? "persist:online" : undefined,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
       backgroundThrottling: false,
     },
   });
+  win.pokerogueMode = mode;
+  const allowed = online ? isOnlineHost : isOfflineUrl;
 
-  // Links nach aussen (Wiki, Discord ...) im Standardbrowser oeffnen, nie in der App.
+  if (online) {
+    // Manche Anmeldeseiten lehnen eingebettete Browser ab; daher ohne "Electron" im User-Agent.
+    win.webContents.setUserAgent(win.webContents.getUserAgent().replace(/\s(Electron|pokerogue-desktop)\/\S+/g, ""));
+  }
+  win.on("page-title-updated", e => e.preventDefault());
+
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) {
-      shell.openExternal(url);
+    if (online && isOnlineHost(url)) {
+      return { action: "allow", overrideBrowserWindowOptions: { autoHideMenuBar: true } };
     }
+    openExternal(url);
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event, url) => {
-    if (!url.startsWith(`${SCHEME}://${HOST}/`)) {
+    if (!allowed(url)) {
       event.preventDefault();
-      if (url.startsWith("https://") || url.startsWith("http://")) {
-        shell.openExternal(url);
-      }
+      openExternal(url);
     }
   });
   win.webContents.on("render-process-gone", (_e, details) => log.error("Renderer beendet", details));
@@ -82,16 +116,102 @@ function createWindow({ show = true } = {}) {
   if (show) {
     win.once("ready-to-show", () => win.show());
   }
-  win.loadURL(START_URL);
+  win.loadURL(online ? ONLINE_URL : START_URL);
   return win;
 }
 
-function buildMenu() {
+/** @type {BrowserWindow | null} */
+let launcherWindow = null;
+
+function showLauncher() {
+  if (launcherWindow && !launcherWindow.isDestroyed()) {
+    launcherWindow.focus();
+    return;
+  }
+  launcherWindow = new BrowserWindow({
+    width: 560,
+    height: 340,
+    resizable: false,
+    maximizable: false,
+    title: "PokeRogue Desktop",
+    backgroundColor: "#1f1b2e",
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload-launcher.js"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  launcherWindow.setMenu(null);
+  launcherWindow.once("ready-to-show", () => launcherWindow?.show());
+  launcherWindow.on("closed", () => {
+    launcherWindow = null;
+  });
+  launcherWindow.loadFile(path.join(__dirname, "launcher.html"));
+}
+
+function openGame(mode) {
+  const previous = mainWindow;
+  buildMenu(mode);
+  mainWindow = createWindow(mode);
+  const win = mainWindow;
+
+  if (mode === "offline") {
+    // Beim Schliessen einmal den Spielstand sichern, dann wirklich schliessen.
+    let closeBackupDone = false;
+    win.on("close", event => {
+      if (closeBackupDone) return;
+      event.preventDefault();
+      closeBackupDone = true;
+      createBackup(win, "quit").finally(() => !win.isDestroyed() && win.close());
+    });
+    win.webContents.once("did-finish-load", () => {
+      setTimeout(() => createBackup(win, "start"), 30_000);
+    });
+  }
+  if (mode === "online") {
+    win.webContents.on("did-fail-load", async (_e, code, desc, url, isMainFrame) => {
+      if (!isMainFrame || code === -3) return; // -3 = abgebrochen (z. B. Weiterleitung)
+      log.warn(`Online-Laden fehlgeschlagen: ${code} ${desc} ${url}`);
+      const { response } = await dialog.showMessageBox(win, {
+        type: "warning",
+        buttons: ["Erneut versuchen", "Offline spielen"],
+        defaultId: 0,
+        message: "pokerogue.net ist gerade nicht erreichbar.",
+        detail: `${desc} (${code})`,
+      });
+      if (win.isDestroyed()) return;
+      if (response === 0) win.loadURL(ONLINE_URL);
+      else openGame("offline");
+    });
+  }
+  win.on("closed", () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  if (launcherWindow && !launcherWindow.isDestroyed()) launcherWindow.close();
+  if (previous && !previous.isDestroyed()) previous.close();
+  log.info(`Modus: ${mode}`);
+}
+
+function switchMode() {
+  saveSettings({ remember: false });
+  showLauncher();
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+}
+
+function buildMenu(mode) {
   const info = readBuildInfo();
+  const offline = mode === "offline";
   const template = [
     {
       label: "Spiel",
       submenu: [
+        { label: offline ? "Modus: Offline" : "Modus: Online", enabled: false },
+        { label: "Modus wechseln ...", click: switchMode },
+        { type: "separator" },
         { label: "Neu laden", accelerator: "CmdOrCtrl+R", click: () => mainWindow?.webContents.reload() },
         { label: "Vollbild", accelerator: "F11", click: () => mainWindow?.setFullScreen(!mainWindow.isFullScreen()) },
         { type: "separator" },
@@ -100,21 +220,23 @@ function buildMenu() {
     },
     {
       label: "Spielstand",
-      submenu: [
-        {
-          label: "Jetzt sichern",
-          click: async () => {
-            const file = await createBackup(mainWindow, "manual");
-            dialog.showMessageBox(mainWindow, {
-              type: "info",
-              message: file ? "Spielstand gesichert." : "Noch kein Spielstand vorhanden.",
-              detail: file ?? "",
-            });
-          },
-        },
-        { label: "Sicherung wiederherstellen ...", click: () => restoreBackup(mainWindow) },
-        { label: "Sicherungsordner oeffnen", click: () => shell.openPath(backupDir()) },
-      ],
+      submenu: offline
+        ? [
+            {
+              label: "Jetzt sichern",
+              click: async () => {
+                const file = await createBackup(mainWindow, "manual");
+                dialog.showMessageBox(mainWindow, {
+                  type: "info",
+                  message: file ? "Spielstand gesichert." : "Noch kein Spielstand vorhanden.",
+                  detail: file ?? "",
+                });
+              },
+            },
+            { label: "Sicherung wiederherstellen ...", click: () => restoreBackup(mainWindow) },
+            { label: "Sicherungsordner oeffnen", click: () => shell.openPath(backupDir()) },
+          ]
+        : [{ label: "Online liegt der Spielstand auf pokerogue.net", enabled: false }],
     },
     {
       label: "Hilfe",
@@ -129,7 +251,7 @@ function buildMenu() {
             dialog.showMessageBox(mainWindow, {
               type: "info",
               message: `PokeRogue Desktop ${app.getVersion()}`,
-              detail: `PokeRogue ${info.pokerogueVersion ?? "?"} (${(info.pokerogueCommit ?? "").slice(0, 7)})`,
+              detail: `Offline-Spiel: PokeRogue ${info.pokerogueVersion ?? "?"} (${(info.pokerogueCommit ?? "").slice(0, 7)})\nOnline: immer die aktuelle Version von pokerogue.net`,
             }),
         },
       ],
@@ -159,26 +281,25 @@ function start() {
     return;
   }
 
-  buildMenu();
-  mainWindow = createWindow();
-  // Beim Schliessen einmal den Spielstand sichern, dann wirklich schliessen.
-  let closeBackupDone = false;
-  mainWindow.on("close", event => {
-    if (closeBackupDone) return;
-    event.preventDefault();
-    closeBackupDone = true;
-    const win = mainWindow;
-    createBackup(win, "quit").finally(() => win && !win.isDestroyed() && win.close());
+  ipcMain.handle("launcher:settings", () => loadSettings());
+  ipcMain.on("launcher:choose", (event, mode, remember) => {
+    if (!launcherWindow || event.sender !== launcherWindow.webContents) return;
+    saveSettings({ mode, remember });
+    openGame(mode);
   });
-  mainWindow.on("closed", () => {
-    mainWindow = null;
-  });
-  mainWindow.webContents.once("did-finish-load", () => {
-    setTimeout(() => createBackup(mainWindow, "start"), 30_000);
-  });
-  setInterval(() => createBackup(mainWindow, "auto"), BACKUP_INTERVAL_MS);
 
-  initUpdater(() => mainWindow);
+  const settings = loadSettings();
+  if (settings.remember && (settings.mode === "offline" || settings.mode === "online")) {
+    openGame(settings.mode);
+  } else {
+    showLauncher();
+  }
+
+  setInterval(() => {
+    if (mainWindow?.pokerogueMode === "offline") createBackup(mainWindow, "auto");
+  }, BACKUP_INTERVAL_MS);
+
+  initUpdater(() => mainWindow ?? launcherWindow);
   log.info(`PokeRogue Desktop ${app.getVersion()} gestartet`, readBuildInfo());
 }
 
@@ -191,7 +312,7 @@ function runSmokeTest() {
   const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS || 180_000);
   const startedAt = Date.now();
   const errors = [];
-  const win = createWindow({ show: false });
+  const win = createWindow("offline", { show: false });
   win.webContents.on("console-message", event => {
     if (event.level === "error") errors.push(event.message);
   });
