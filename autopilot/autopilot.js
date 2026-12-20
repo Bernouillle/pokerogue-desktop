@@ -648,7 +648,8 @@
       ap.catchWave = battle.waveIndex;
       ap.catchTries = 0;
     }
-    if (ap.catchTries >= 3 || me.getHpRatio() < 0.5) return null;
+    // Jeder Wurf kostet einen Zug, in dem der Gegner trifft: max. 2 Baelle und nur bei guter Gesundheit
+    if (ap.catchTries >= 2 || me.getHpRatio() < 0.7) return null;
     const top = Math.max(...party.map(p => p.level));
     if (party.length >= 4 && foe.level < top - 10) return null;
     const lowRisk = threatTo(me, foe) < 0.35;
@@ -828,7 +829,7 @@
       }
       return best ?? { value: -6, target: null };
     }
-    if (/ETHER|ELIXIR|PP_UP|PP_MAX/.test(id)) {
+    if (/ETHER|ELIXIR|PP_UP|PP_MAX/.test(id) || cls === "PokemonPpRestoreModifierType" || cls === "PokemonAllMovePpRestoreModifierType") {
       const t = cands.filter(c => !c.p.isFainted()).sort((a, b) => minPpRatio(a.p) - minPpRatio(b.p))[0];
       if (!t) return none;
       const low = minPpRatio(t.p);
@@ -939,7 +940,7 @@
     let v = itemRule(s, type).value;
     // Vor Boss-/Rivalenwellen (jede 10.) ist Heilung wichtiger
     const nextWave = safe(() => s.currentBattle.waveIndex, 0) + 1;
-    if (nextWave % 10 === 0 && /POTION|FULL_RESTORE|REVIVE/.test(id)) v *= 1.3;
+    if (nextWave % 10 === 0 && /POTION|FULL_RESTORE|REVIVE|HpRestore|Revive/.test(id)) v *= 1.3;
     if (!shop) v += learnedBonus("items", id) * P().itemLearnWeight;
     return v;
   }
@@ -960,10 +961,15 @@
         const cost = opt.cost ?? Infinity;
         if (cost > money * 0.7) continue;
         const id = typeId(opt.type);
-        if (!/POTION|FULL_RESTORE|REVIVE|ETHER|ELIXIR|FULL_HEAL/.test(id)) continue;
+        // Laden-Items haben im Spiel keine id, nur die Klasse (z. B. PokemonHpRestoreModifierType)
+        if (!/POTION|FULL_RESTORE|REVIVE|ETHER|ELIXIR|FULL_HEAL|HpRestore|PpRestore|StatusHeal|Revive/.test(id)) continue;
         // Gleiche Item-Regeln wie bei Belohnungen, Preis im Verhaeltnis zum Geld abziehen
         const want = itemValue(s, opt, { shop: true }) - (cost / Math.max(1, money)) * 12;
         if (want >= 12 && (!pick || want > pick.want)) pick = { ...so, want, id };
+      }
+      if (!pick && !st.shopLogged && partyNeeds(s).hurt.length) {
+        st.shopLogged = true;
+        log(`Laden: nichts gekauft (Geld ${money}; ${shop.map(so => `${typeId(so.o.modifierTypeOption.type)} ${so.o.modifierTypeOption.cost}`).join(", ")})`);
       }
       if (pick) {
         st.buys++;
@@ -1549,6 +1555,9 @@
     if (name === "TitlePhase") idx = 0; // Classic
     else if (name === "SelectBiomePhase") idx = chooseBiome(opts);
     else if (name === "AttemptCapturePhase") idx = opts.length - 1; // Team voll: nicht behalten
+    // Team voll nach einem Mystery Encounter (Zusammenfassung / Pokedex / Ja / Nein): nicht behalten.
+    // Sonst landet der Bot in einer Schleife aus Zusammenfassung -> Team voll -> Zusammenfassung.
+    else if (/MysteryEncounter/.test(name ?? "") && opts.length === 4 && s.getPlayerParty().length >= 6) idx = 3;
     else idx = Math.max(0, opts.findIndex(o => o.selectable !== false));
     selectOption(h, idx);
     wait(400);
@@ -1651,7 +1660,12 @@
     if (mode === PartyUiMode.FAINT_SWITCH || mode === PartyUiMode.POST_BATTLE_SWITCH) {
       if (!cb) return false;
       const foes = s.getEnemyField().filter(p => p?.isActive(true));
-      const bench = benchCandidates(s).map(c => ({ ...c, m: matchup(c.p, foes) })).sort((a, b) => b.m - a.m);
+      // Matchup plus Vorrang fuer den Hauptträger; deutlich unterlevelte Pokemon nur im Notfall
+      const top = Math.max(...party.filter(p => !p.isFainted()).map(p => p.level), 1);
+      const cr = carryOf(s);
+      const bench = benchCandidates(s)
+        .map(c => ({ ...c, m: matchup(c.p, foes) + (c.p === cr ? 0.4 : 0) - Math.max(0, top - c.p.level - 4) * 0.1 }))
+        .sort((a, b) => b.m - a.m);
       if (!bench.length) return call(6, PartyOption.CANCEL);
       log(`Schicke ${pname(bench[0].p)} in den Kampf`);
       return call(bench[0].i, PartyOption.SEND_OUT);
