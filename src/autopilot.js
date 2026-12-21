@@ -31,6 +31,13 @@ function userScriptPath() {
   return path.join(userDir(), SCRIPT_NAME);
 }
 
+/** Vom Start-Update heruntergeladene Fassung (getrennt von der eigenen Datei). */
+function onlineScriptPath() {
+  const dir = path.join(userDir(), "aktualisiert");
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, SCRIPT_NAME);
+}
+
 function memoryPath() {
   return path.join(userDir(), MEMORY_NAME);
 }
@@ -50,29 +57,32 @@ function compareVersions(a, b) {
   return 0;
 }
 
-/** Welche Autopilot-Datei wird geladen? Die eigene, wenn sie mindestens so neu ist wie die mitgelieferte. */
-function resolveScript() {
-  let bundled = null;
+function readScript(file, source) {
+  if (!fs.existsSync(file)) return null;
   try {
-    const code = fs.readFileSync(bundledScriptPath(), "utf8");
-    bundled = { code, version: readVersion(code), source: "mitgeliefert", file: bundledScriptPath() };
+    const code = fs.readFileSync(file, "utf8");
+    return { code, version: readVersion(code), source, file };
   } catch (err) {
-    log.warn("Mitgelieferter Autopilot fehlt", err);
+    log.warn(`Autopilot-Datei nicht lesbar: ${file}`, err);
+    return null;
   }
-  let own = null;
-  if (fs.existsSync(userScriptPath())) {
-    try {
-      const code = fs.readFileSync(userScriptPath(), "utf8");
-      own = { code, version: readVersion(code), source: "eigene Datei", file: userScriptPath() };
-    } catch (err) {
-      log.warn("Eigene Autopilot-Datei nicht lesbar", err);
-    }
-  }
-  if (own && (!bundled || compareVersions(own.version, bundled.version) >= 0)) return own;
-  if (own && bundled) {
-    log.info(`Eigene Autopilot-Datei (${own.version}) ist aelter als die mitgelieferte (${bundled.version}), nutze mitgelieferte.`);
-  }
-  return bundled;
+}
+
+/**
+ * Welche Autopilot-Datei wird geladen? Die mit der hoechsten @version aus:
+ * eigener Datei, automatisch heruntergeladener Datei und mitgelieferter Datei.
+ * Bei gleicher Version gewinnt die eigene Datei, dann die heruntergeladene.
+ */
+function resolveScript() {
+  const candidates = [
+    readScript(userScriptPath(), "eigene Datei"),
+    readScript(onlineScriptPath(), "aus dem Internet aktualisiert"),
+    readScript(bundledScriptPath(), "mitgeliefert"),
+  ].filter(Boolean);
+  if (!candidates.length) log.warn("Keine Autopilot-Datei gefunden");
+  let best = null;
+  for (const c of candidates) if (!best || compareVersions(c.version, best.version) > 0) best = c;
+  return best;
 }
 
 let current = null; // zuletzt geladene Datei
@@ -159,6 +169,49 @@ async function reload(win) {
   }
 }
 
+// Die Autopilot-Datei wird beim Start der App direkt von GitHub aktualisiert. Sie ist klein und
+// braucht dafuer kein App-Update. Quelle ist der Hauptzweig des oeffentlichen Repos, aus dem auch
+// die Releases gebaut werden.
+const REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/Bernouillle/pokerogue-desktop/main/autopilot/autopilot.js";
+
+/**
+ * Neueste Autopilot-Datei holen. Ist sie neuer als die geladene, wird sie gespeichert und, wenn
+ * ein Spielfenster offen ist, sofort eingesetzt (ein laufender Autopilot laeuft weiter).
+ */
+async function updateFromRemote(getWin) {
+  try {
+    const { net } = require("electron");
+    const res = await net.fetch(`${REMOTE_SCRIPT_URL}?t=${Date.now()}`, { signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const code = await res.text();
+    const version = readVersion(code);
+    if (version === "0" || code.length > 5_000_000 || !code.includes("window.__autopilot")) {
+      throw new Error("Datei sieht nicht wie der Autopilot aus");
+    }
+    const active = resolveScript();
+    if (active && compareVersions(version, active.version) <= 0) {
+      log.info(`Autopilot aktuell (${active.version}, online ${version})`);
+      return false;
+    }
+    const file = onlineScriptPath();
+    fs.writeFileSync(`${file}.tmp`, code);
+    fs.renameSync(`${file}.tmp`, file);
+    log.info(`Autopilot aktualisiert: ${active?.version ?? "-"} -> ${version}`);
+    const win = getWin();
+    if (win && !win.isDestroyed() && win.pokerogueMode === "offline") {
+      const loaded = await win.webContents.executeJavaScript("!!window.__autopilot", true).catch(() => false);
+      if (loaded) {
+        const running = await isRunning(win);
+        await inject(win, { start: running || wantRunning });
+      }
+    }
+    return true;
+  } catch (err) {
+    log.warn("Autopilot-Update nicht moeglich", err?.message ?? err);
+    return false;
+  }
+}
+
 /** Fuer jedes (Neu-)Laden der Spielseite: Autopilot einsetzen und ggf. starten. */
 function attach(win, { autostart }) {
   win.webContents.on("did-finish-load", () => {
@@ -227,6 +280,8 @@ async function restoreBundled(win) {
   if (fs.existsSync(userScriptPath())) {
     fs.renameSync(userScriptPath(), path.join(userDir(), `autopilot-alt-${Date.now()}.js`));
   }
+  // Auch die heruntergeladene Fassung entfernen (beim naechsten Start wird erneut nach Updates gesucht)
+  fs.rmSync(onlineScriptPath(), { force: true });
   await reload(win);
 }
 
@@ -324,4 +379,4 @@ function menu(getWin, { autostart, setAutostart }) {
   };
 }
 
-module.exports = { attach, registerIpc, menu, toggle, userDir, resolveScript, info };
+module.exports = { attach, registerIpc, menu, toggle, userDir, resolveScript, info, updateFromRemote };

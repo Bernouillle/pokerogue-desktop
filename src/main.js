@@ -314,6 +314,8 @@ function start() {
   }, BACKUP_INTERVAL_MS);
 
   initUpdater(() => mainWindow ?? launcherWindow);
+  // Autopilot-Datei unabhaengig vom App-Update aktuell halten (klein, schnell)
+  if (app.isPackaged) autopilot.updateFromRemote(() => mainWindow);
   log.info(`PokeRogue Desktop ${app.getVersion()} gestartet`, readBuildInfo());
 }
 
