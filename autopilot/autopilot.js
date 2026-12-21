@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  1.2.0
+// @version  1.3.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.2.0";
+  const VERSION = "1.3.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -43,6 +43,7 @@
   };
   const PartyOption = { CANCEL: -1, SEND_OUT: 0, PASS_BATON: 1, REVIVE: 2, APPLY: 3, TEACH: 4, SELECT: 13, MOVE_1: 3000 };
   const SummaryUiMode = { DEFAULT: 0, LEARN_MOVE: 1 };
+  const UiMode = { MESSAGE: 0, TITLE: 1, EGG_GACHA: 28 }; // Auszug aus dem UiMode-Enum des Spiels
   const SaveSlotUiMode = { LOAD: 0, SAVE: 1 };
   const PokeballType = { POKEBALL: 0, GREAT_BALL: 1, ULTRA_BALL: 2, ROGUE_BALL: 3, MASTER_BALL: 4 };
   const MAX_WAVE = 200;
@@ -517,14 +518,14 @@
     // Vorher wuerde Training ihn bremsen (beim ersten Rivalen in Welle 8 muss er stark sein).
     if (me.level < levelCap(s) - 1) return null;
     const cands = benchCandidates(s)
-      .filter(({ p }) => p.level <= me.level - 4 && p.getHpRatio() >= 0.6 && p.level >= foe.level - 3)
+      .filter(({ p }) => p.level <= me.level - 3 && p.getHpRatio() >= 0.6 && p.level >= foe.level - 4)
       .map(c => {
         let off = 0;
         for (const { move } of usableMoves(c.p)) off = Math.max(off, moveScore(c.p, move, foe, foes, null).score);
         return { ...c, off, thr: threatTo(c.p, foe) };
       })
       // Der Gegner trifft beim Einwechseln einmal frei: nur, wenn das sicher ist und der Nachruecker ihn bald besiegt
-      .filter(c => c.thr < 0.3 && c.off >= 0.35)
+      .filter(c => c.thr < 0.45 && c.off >= 0.25)
       .sort((a, b) => b.p.level - a.p.level);
     if (!cands.length) return null;
     ap.trainWave = battle.waveIndex;
@@ -661,7 +662,46 @@
     return { command: Command.FIGHT, cursor: 0 };
   }
 
+  /** Ist dieser Gegner ein Shiny (oder eine Shiny-Variante), das wir noch nicht besitzen? */
+  function isNewShiny(s, foe) {
+    if (!safe(() => foe.isShiny(), false)) return false;
+    const caught = safe(() => BigInt(s.gameData.dexData[foe.species.speciesId].caughtAttr ?? 0), 0n);
+    const variantBit = [16n, 32n, 64n][safe(() => foe.variant, 0)] ?? 16n;
+    return !(caught & 2n) || !(caught & variantBit);
+  }
+
+  /**
+   * Neue Shinies fangen hat Vorrang (Ziel: alle Shinies sammeln; Shinies im Team erhoehen das Glueck
+   * und damit die Chance auf bessere Items). Bester Ball zuerst, bis zu 12 Versuche, auch bei vollem
+   * Team: Das Spiel traegt das Shiny beim Fangen in den Pokedex ein, auch wenn es nicht ins Team kommt.
+   */
+  function tryCatchShiny(s, foes, me) {
+    const battle = s.currentBattle;
+    if (battle.battleType !== BattleType.WILD || foes.length !== 1) return null;
+    const foe = foes[0];
+    if (!isNewShiny(s, foe)) return null;
+    const counts = s.pokeballCounts ?? {};
+    const ball = [PokeballType.MASTER_BALL, PokeballType.ROGUE_BALL, PokeballType.ULTRA_BALL, PokeballType.GREAT_BALL, PokeballType.POKEBALL].find(
+      b => (counts[b] ?? 0) > 0,
+    );
+    if (ball === undefined) return null;
+    // Bosse lassen sich erst fangen, wenn alle Schild-Segmente weg sind (ausser mit dem Meisterball)
+    if (ball !== PokeballType.MASTER_BALL && safe(() => foe.isBoss() && foe.bossSegmentIndex > 0, false)) return null;
+    if (ap.shinyWave !== battle.waveIndex) {
+      ap.shinyWave = battle.waveIndex;
+      ap.shinyTries = 0;
+      log(`Neues Shiny entdeckt: ${pname(foe)} (Variante ${safe(() => foe.variant, 0) + 1})`);
+    }
+    if (ap.shinyTries >= 12) return null;
+    // Nur werfen, solange der aktive Kaempfer den naechsten Treffer sicher uebersteht
+    if (threatTo(me, foe) >= 0.9) return null;
+    ap.shinyTries++;
+    return { command: Command.BALL, cursor: ball, why: `Fange Shiny ${pname(foe)} (Versuch ${ap.shinyTries})` };
+  }
+
   function tryCatch(s, foes, me, best) {
+    const shiny = tryCatchShiny(s, foes, me);
+    if (shiny) return shiny;
     const battle = s.currentBattle;
     const params = P();
     if (battle.battleType !== BattleType.WILD || foes.length !== 1 || battle.double) return null;
@@ -1345,7 +1385,10 @@
       const dex = gd.dexData[id];
       const ivSum = (dex.ivs ?? []).reduce((a, b) => a + b, 0);
       const learned = learnedBonus("starters", id);
-      const value = cost * 8 + ivSum / 6 + learned + rnd() * 4;
+      // Besessene Shinies bringen Glueck (bessere Items): je hoehere Variante, desto mehr
+      const caught = safe(() => BigInt(dex.caughtAttr ?? 0), 0n);
+      const shinyLuck = caught & 2n ? (caught & 64n ? 3 : caught & 32n ? 2 : 1) : 0;
+      const value = cost * 8 + ivSum / 6 + learned + shinyLuck * 4 + rnd() * 4;
       return { id, cost, value };
     });
     // Ein starker Anfuehrer (Carry) traegt den Run: zuerst ihn waehlen (doppelt gewichtet,
@@ -1400,7 +1443,7 @@
     let bestTeam = null;
     const leads = [...pool]
       .filter(c => c.cost <= limit - 1)
-      .map(c => ({ ...c, leadValue: c.value * 2 + learnedBonus("leads", c.id) * 1.5 + learnedBonus("carries", c.id) * 0.75 + leadRivalFit(typesFor(c.id)) }))
+      .map(c => ({ ...c, leadValue: c.value * 2 + learnedBonus("leads", c.id) * 1.5 + learnedBonus("carries", c.id) * 0.75 + leadRivalFit(typesFor(c.id)) + rnd() * 12 }))
       .sort((a, b) => b.leadValue - a.leadValue)
       .slice(0, 25);
     for (const lead of leads) {
@@ -1440,8 +1483,9 @@
     }
     return {
       speciesId: id,
-      shiny: false,
-      variant: 0,
+      // Eigene Shinies einsetzen (hoechste Variante): Shinies im Team erhoehen das Glueck
+      shiny: !!(caught & 2n),
+      variant: caught & 2n ? (caught & 64n ? 2 : caught & 32n ? 1 : 0) : 0,
       formIndex: 0,
       female,
       abilityIndex,
@@ -1606,6 +1650,8 @@
         return handleSaveSlot(s, phase, h);
       case "MysteryEncounterUiHandler":
         return handleMysteryEncounter(s, phase, h);
+      case "EggGachaUiHandler":
+        return handleEggGacha(s, phase, h);
       case "EggSummaryUiHandler":
       case "RunInfoUiHandler":
       case "GameStatsUiHandler":
@@ -1645,11 +1691,96 @@
       log("Setze gespeicherten Run fort");
       ensureRun();
     } else {
+      // Vor jedem neuen Run: Gutscheine in der Shiny-Ei-Maschine einloesen
+      if (wantEggGacha(s)) {
+        ap.gachaOpenedAt = Date.now();
+        log(`Ei-Maschine (Shiny): ${voucherSummary(s)}`);
+        s.ui.setOverlayMode(UiMode.EGG_GACHA);
+        wait(1500);
+        return true;
+      }
       log("Starte neuen Classic-Run");
       newRun("neu");
     }
     selectOption(h, 0);
     wait(1000);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Eier: Gutscheine in der Shiny-Maschine einloesen (Ziel: alle Shinies sammeln)
+  // ---------------------------------------------------------------------------
+  // Auswahl in der Maschine (cursor): 0 = 1 Gutschein/1 Ei, 1 = 10 Gutscheine/10 Eier,
+  // 2 = Plus/5 Eier, 3 = Premium/10 Eier, 4 = Gold/25 Eier. VoucherType: REGULAR 0, PLUS 1, PREMIUM 2, GOLDEN 3
+  const GACHA_CHOICES = [
+    { cursor: 4, voucher: 3, need: 1, eggs: 25 },
+    { cursor: 3, voucher: 2, need: 1, eggs: 10 },
+    { cursor: 2, voucher: 1, need: 1, eggs: 5 },
+    { cursor: 1, voucher: 0, need: 10, eggs: 10 },
+    { cursor: 0, voucher: 0, need: 1, eggs: 1 },
+  ];
+  const GACHA_SHINY = 2;
+  const MAX_EGGS = 99;
+
+  function gachaChoice(s) {
+    const gd = s.gameData;
+    const eggs = safe(() => gd.eggs.length, MAX_EGGS);
+    return GACHA_CHOICES.find(c => (gd.voucherCounts?.[c.voucher] ?? 0) >= c.need && eggs + c.eggs <= MAX_EGGS) ?? null;
+  }
+
+  function voucherSummary(s) {
+    const v = s.gameData.voucherCounts ?? [];
+    return `Gutscheine ${v[0] ?? 0}/${v[1] ?? 0}/${v[2] ?? 0}/${v[3] ?? 0} (normal/Plus/Premium/Gold), Eier ${safe(() => s.gameData.eggs.length, "?")}`;
+  }
+
+  function wantEggGacha(s) {
+    if (ap.eggGacha === false) return false;
+    if (ap.gachaDoneAt && Date.now() - ap.gachaDoneAt < 60_000) return false; // nicht in einer Schleife oeffnen
+    return !!gachaChoice(s);
+  }
+
+  function handleEggGacha(s, phase, h) {
+    if (Date.now() - ap.lastChange < ms(400)) return false;
+    // Animationen und Zusammenfassung ueberspringen
+    if (h.transitioning) {
+      press(h, Button.ACTION);
+      wait(300);
+      return true;
+    }
+    if (safe(() => h.eggGachaSummaryContainer.visible, false)) {
+      if (!h.summaryFinished) return false;
+      press(h, Button.ACTION);
+      wait(500);
+      return true;
+    }
+    const choice = gachaChoice(s);
+    // Nur einloesen, wenn die Maschine fuer diesen Titelbildschirm geoeffnet wurde (nicht mitten im Run)
+    if (!choice || !ap.gachaOpenedAt || Date.now() - ap.gachaOpenedAt > 10 * 60_000) {
+      // Nur einmal schliessen: Ein zweites "Zurueck" waehrend der Ausblendung leert die Menue-Kette
+      // und das Spiel bleibt am Titelbildschirm ohne Auswahl haengen.
+      if (ap.gachaClosingAt && Date.now() - ap.gachaClosingAt < 6000) return false;
+      ap.gachaClosingAt = Date.now();
+      ap.gachaDoneAt = Date.now();
+      ap.gachaOpenedAt = 0;
+      log(`Ei-Maschine fertig: ${voucherSummary(s)}`);
+      press(h, Button.CANCEL);
+      wait(800);
+      return true;
+    }
+    if (h.gachaCursor !== GACHA_SHINY) {
+      safe(() => h.setGachaCursor(GACHA_SHINY));
+      wait(500);
+      return true;
+    }
+    if (h.cursor !== choice.cursor) h.setCursor(choice.cursor);
+    log(`Ei-Maschine: ${choice.eggs} Ei(er) aus der Shiny-Maschine`);
+    const m = ap.memory;
+    if (m) {
+      m.eggsPulled = (m.eggsPulled ?? 0) + choice.eggs;
+      ap.memoryDirty = true;
+    }
+    press(h, Button.ACTION);
+    wait(1500);
     return true;
   }
 

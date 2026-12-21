@@ -47,6 +47,15 @@ dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter,
 - **Items** werden nach ihrer Wirkung bewertet (Heilung nach fehlender KP, Typ-Verstaerker passend zur besten
   Attacke, Bonbons an den Hauptträger usw.).
 
+### Shinies sammeln
+
+- **Ei-Maschine**: Vor jedem neuen Run loest der Autopilot alle Ei-Gutscheine in der **Shiny-Maschine** ein
+  (Gold, Premium, Plus, dann normale; hoechstens 99 Eier). Die Eier schluepfen waehrend der Runs.
+- **Shinies fangen**: Ein wildes Shiny (oder eine neue Shiny-Variante), das noch fehlt, wird mit dem besten Ball
+  gefangen, auch bei vollem Team (es landet trotzdem im Pokedex).
+- **Shiny-Starter**: Besessene Shinies werden als Starter eingesetzt (hoechste Variante). Shinies im Team erhoehen
+  das Glueck und damit die Chance auf bessere Items.
+
 ### Dazulernen
 
 Nach jedem Run wird ausgewertet, was funktioniert hat, und in `lerndaten.json` gespeichert:
