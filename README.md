@@ -33,6 +33,19 @@ dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter,
 - Ohne laufenden Run startet er selbst einen neuen Classic-Run, waehlt Starter und einen **freien** Speicherplatz.
   Sind alle 5 Plaetze belegt, haelt er an. Nach einer Niederlage beginnt er den naechsten Run, nach einem Sieg haelt er an.
 - **Status ...** zeigt gespielte Runs, beste Welle und die aktuellen Strategiewerte.
+- **Schnelldurchlauf**: Waehrend der Autopilot laeuft, spielt das Spiel etwa 4x schneller (Animationen aus, Ton aus).
+  Diese Einstellungen gelten nur zur Laufzeit und werden beim Stoppen zurueckgesetzt.
+
+### Taktik
+
+- **Hauptträger (Carry)**: Ein starker Starter fuehrt den Run, bekommt Sonderbonbons und Items und kaempft bevorzugt.
+  Versagt er in dieser Rolle (faellt oft um, macht wenig Schaden), uebernimmt ein staerkeres Teammitglied; der alte
+  bleibt im Team.
+- **Typentabelle**: Schaden wird mit der Typwirkung des Spiels berechnet (sehr effektiv, nicht sehr effektiv, keine
+  Wirkung). Das Starterteam wird so gewaehlt, dass es viele Typen sehr effektiv trifft, keine gemeinsame Schwaeche hat
+  und Typen nicht doppelt vorkommen.
+- **Items** werden nach ihrer Wirkung bewertet (Heilung nach fehlender KP, Typ-Verstaerker passend zur besten
+  Attacke, Bonbons an den Hauptträger usw.).
 
 ### Dazulernen
 
@@ -41,6 +54,8 @@ Nach jedem Run wird ausgewertet, was funktioniert hat, und in `lerndaten.json` g
 - **Starter**: welche Starter in langen Runs dabei waren (bevorzugt diese, probiert aber auch Neues).
 - **Belohnungen**: welche Items mit langen Runs zusammenhaengen.
 - **Mystery Encounter** und **Biome**: welche Wahl sich bewaehrt hat.
+- **Hauptträger** und **Boss-Typen**: welche Anfuehrer weit kamen und welche Typen Bosse und Trainer oft haben
+  (haeufige Boss-Typen zaehlen bei der Teamwahl staerker).
 - **Gefaehrliche Gegner**: Pokemon, die Runs beendet haben; gegen sie wird frueher gewechselt.
 - **Strategiewerte** (wann wechseln, wann fangen, wann heilen, wann neu wuerfeln ...): jeder Run probiert leicht
   veraenderte Werte; was besser abschneidet, wird uebernommen.

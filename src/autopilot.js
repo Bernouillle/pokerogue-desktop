@@ -164,6 +164,15 @@ function attach(win, { autostart }) {
   win.webContents.on("did-finish-load", () => {
     inject(win, { start: autostart() || wantRunning });
   });
+  // F8 direkt an der Tastatur abfangen. Ein reines Menue-Kuerzel reicht nicht: Unter Windows
+  // gehen Tasten zuerst an die Spielseite, und das Spiel verschluckt sie (preventDefault),
+  // dann loest das Menue-Kuerzel nie aus.
+  win.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || input.key !== "F8" || input.isAutoRepeat) return;
+    if (input.control || input.alt || input.shift || input.meta) return;
+    event.preventDefault();
+    toggle(win);
+  });
 }
 
 function readMemory() {
@@ -293,7 +302,8 @@ function menu(getWin, { autostart, setAutostart }) {
   return {
     label: "Autopilot",
     submenu: [
-      { label: "Starten / Stoppen", accelerator: "F8", click: () => toggle(w()) },
+      // F8 wird in attach() abgefangen; hier nur angezeigt, damit es nicht doppelt schaltet.
+      { label: "Starten / Stoppen", accelerator: "F8", registerAccelerator: false, click: () => toggle(w()) },
       { label: "Status ...", click: () => showStatus(w()) },
       {
         label: "Beim Oeffnen automatisch starten",
