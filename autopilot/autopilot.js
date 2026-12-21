@@ -1386,10 +1386,21 @@
       }
       return { picks, value };
     };
+    // Der Anfuehrer muss den ersten Rivalen (Welle 8) schlagen: dessen Vogel (Flug) toetete in Dominiks
+    // ersten 143 Runs die Haelfte aller Runs. Flug-schwache Anfuehrer (Pflanze, Kaefer, Kampf) abwerten,
+    // Gestein, Elektro, Eis und Stahl bevorzugen.
+    const leadRivalFit = types => {
+      if (!types.length) return 0;
+      const weak = typeEff(T.Flug, types);
+      let v = weak >= 4 ? -40 : weak >= 2 ? -22 : weak < 1 ? 8 : 0;
+      if (types.some(t => [T.Gestein, T.Elektro, T.Eis].includes(t))) v += 12;
+      if (typeEff(T.Normal, types) < 1) v += 4;
+      return v;
+    };
     let bestTeam = null;
     const leads = [...pool]
       .filter(c => c.cost <= limit - 1)
-      .map(c => ({ ...c, leadValue: c.value * 2 + learnedBonus("leads", c.id) * 1.5 + learnedBonus("carries", c.id) * 0.75 }))
+      .map(c => ({ ...c, leadValue: c.value * 2 + learnedBonus("leads", c.id) * 1.5 + learnedBonus("carries", c.id) * 0.75 + leadRivalFit(typesFor(c.id)) }))
       .sort((a, b) => b.leadValue - a.leadValue)
       .slice(0, 25);
     for (const lead of leads) {
