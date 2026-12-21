@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.0.1
+// @version  2.0.2
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.0.1";
+  const VERSION = "2.0.2";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -1757,11 +1757,30 @@
     return safe(() => target.canSetStatus(attr.effect, true, false, me), false) ? 1 : 0;
   }
 
+  /**
+   * Zuege, die in dieser Lage nichts bewirken, bekommt das Netz gar nicht erst angeboten.
+   * Sonst kann es sich festspielen: z. B. Statuswerte immer weiter erhoehen, waehrend ein harmloser
+   * Gegner auch nichts tut (Endlos-Kampf, so geschehen in 2.0.1).
+   */
+  function pointlessMove(me, move, foes) {
+    if (move.category !== MoveCategory.STATUS) return false;
+    const boost = selfBoostMove(move);
+    if (boost) {
+      const stats = boost.stats?.length ? boost.stats : [];
+      return !stats.length || stats.every(st => safe(() => me.getStatStage(st), 0) >= 4);
+    }
+    if (hasAttr(move, "HealAttr")) return me.getHpRatio() >= 0.9;
+    // Statusproblem zufuegen: nur, wenn mindestens ein Gegner es noch bekommen kann
+    if (safe(() => move.getAttrs("StatusEffectAttr").some(a => !a.selfTarget), false)) return !foes.some(f => inflictsStatus(me, move, f));
+    return true; // sonstige Statusattacken (Heuler, Silberblick ...) waehlt auch der Regel-Bot nie
+  }
+
   /** Alle moeglichen Zuege mit ihren 22 Aktions-Werten. */
   function netCandidates(s, me, foes, ally, moves) {
     const out = [];
     for (const m of moves) {
       const move = m.move;
+      if (pointlessMove(me, move, foes)) continue;
       const targets = isSpread(move) || move.category === MoveCategory.STATUS && selfBoostMove(move) ? [foes[0]] : foes;
       for (const t of targets) {
         const r = moveScore(me, move, t, foes, ally);
@@ -1823,6 +1842,14 @@
     if (ruleCmd.command === Command.BALL || ruleCmd.fixed) return ruleCmd; // Fangen und Training bleiben Regeln
     const { me, foes, ally, moves, battle } = ctx;
     if (!foes.length || !moves.length) return ruleCmd;
+    // Notbremse: dauert ein Kampf ungewoehnlich lange, spielt der Regel-Bot ihn zu Ende
+    if (battle.turn > 25) {
+      if (ap.netLongFightWave !== battle.waveIndex) {
+        ap.netLongFightWave = battle.waveIndex;
+        log(`W${battle.waveIndex}: Kampf dauert ueber 25 Runden, Regel-Bot uebernimmt bis zum Wellenende`, "warn");
+      }
+      return ruleCmd;
+    }
     let cands;
     let state;
     try {
