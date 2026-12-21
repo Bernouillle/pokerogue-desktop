@@ -8,9 +8,17 @@ const { backupDir, createBackup, exportBackup, restoreBackup } = require("./back
 const { loadSettings, saveSettings } = require("./settings");
 const { initUpdater, checkForUpdates } = require("./updater");
 const autopilot = require("./autopilot");
+const training = require("./training");
 
 const SMOKE_TEST = process.argv.includes("--smoke-test");
 const BACKUP_INTERVAL_MS = 10 * 60 * 1000;
+// Optional: "PokeRogue Desktop.exe --training=4" startet direkt das Training mit 4 Fenstern
+const TRAINING_ARG = (() => {
+  const arg = process.argv.find(a => a.startsWith("--training"));
+  if (!arg) return 0;
+  const n = Number.parseInt(arg.split("=")[1] ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 16) : -1;
+})();
 
 if (SMOKE_TEST) {
   // Eigener, leerer Profilordner, damit der Test nie echte Spielstaende anfasst.
@@ -159,6 +167,12 @@ function openGame(mode) {
   mainWindow = createWindow(mode);
   const win = mainWindow;
 
+  if (mode === "offline" && TRAINING_ARG && !training.isRunning()) {
+    // Start mit --training=N: Trainingsfenster starten, sobald das Spiel geladen ist
+    win.webContents.once("did-finish-load", () => {
+      setTimeout(() => !win.isDestroyed() && training.start(win, TRAINING_ARG), 20_000);
+    });
+  }
   if (mode === "offline") {
     // Autopilot nach jedem Laden der Spielseite einsetzen (startet nur, wenn gewuenscht).
     autopilot.attach(win, { autostart: () => !!loadSettings().autopilotAutostart });
@@ -192,6 +206,8 @@ function openGame(mode) {
   }
   win.on("closed", () => {
     if (mainWindow === win) mainWindow = null;
+    // Trainingsfenster sind unsichtbar: ohne Spielfenster wuerden sie die App am Leben halten.
+    if (!mainWindow && training.isRunning()) training.stop();
   });
 
   if (launcherWindow && !launcherWindow.isDestroyed()) launcherWindow.close();
@@ -247,6 +263,7 @@ function buildMenu(mode) {
           autopilot.menu(() => mainWindow, {
             autostart: () => !!loadSettings().autopilotAutostart,
             setAutostart: on => saveSettings({ autopilotAutostart: on }),
+            extra: training.menuItems(() => mainWindow),
           }),
         ]
       : []),

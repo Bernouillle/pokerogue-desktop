@@ -30,7 +30,7 @@ function registerGameProtocol() {
     throw new Error(`Spieldateien fehlen in ${base}. Zuerst "npm run build:game" ausfuehren.`);
   }
 
-  protocol.handle(SCHEME, request => {
+  gameHandler = request => {
     const url = new URL(request.url);
     if (url.host !== HOST) {
       return new Response("Not found", { status: 404 });
@@ -47,9 +47,18 @@ function registerGameProtocol() {
       return new Response("Not found", { status: 404 });
     }
     return net.fetch(pathToFileURL(file).toString());
-  });
+  };
+  protocol.handle(SCHEME, gameHandler);
 
   return base;
+}
+
+let gameHandler = null;
+
+/** Spiel-Protokoll auch in einem eigenen Speicherbereich (z. B. Trainingsfenster) bereitstellen. */
+function registerGameProtocolFor(ses) {
+  if (!gameHandler) throw new Error("registerGameProtocol zuerst aufrufen");
+  if (!ses.protocol.isProtocolHandled(SCHEME)) ses.protocol.handle(SCHEME, gameHandler);
 }
 
 function readBuildInfo() {
@@ -60,4 +69,12 @@ function readBuildInfo() {
   }
 }
 
-module.exports = { START_URL, SCHEME, HOST, registerSchemePrivileges, registerGameProtocol, readBuildInfo };
+module.exports = {
+  START_URL,
+  SCHEME,
+  HOST,
+  registerSchemePrivileges,
+  registerGameProtocol,
+  registerGameProtocolFor,
+  readBuildInfo,
+};

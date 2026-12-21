@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  1.3.0
+// @version  2.0.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.3.0";
+  const VERSION = "2.0.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -214,6 +214,7 @@
     const base = freshMemory();
     ap.memory = mem && mem.format === MEMORY_FORMAT ? { ...base, ...mem, params: { ...DEFAULT_PARAMS, ...mem.params } } : base;
     log(`Lerndaten geladen: ${ap.memory.runs.length} Runs, beste Welle ${ap.memory.bestWave}`);
+    if (!ap.net) await loadNet();
   }
 
   async function saveMemory() {
@@ -265,6 +266,7 @@
       faints: [],
       params: { ...p },
       wave: 0,
+      netMode: ap.net?.mode === "selbst",
     };
   }
 
@@ -322,6 +324,7 @@
     record.trainer = safe(() => (s.currentBattle.trainer ? s.currentBattle.trainer.getName?.() ?? "Trainer" : null), null);
     if (!won) log(`Niederlage gegen ${record.foes.join(" + ")}${record.trainer ? ` (${record.trainer})` : ""}; Team: ${record.team.join(", ")}`);
     adaptParams(wave);
+    safe(() => netFinishRun(wave, !won));
     log(`Run beendet bei Welle ${wave}${won ? " (GEWONNEN!)" : ""}. Runs: ${mem.runs.length}, beste Welle: ${mem.bestWave}`);
     ap.run = null;
     mem.currentRun = null;
@@ -531,7 +534,7 @@
     ap.trainWave = battle.waveIndex;
     const c = cands[0];
     log(`Training: ${pname(c.p)} (L${c.p.level}) uebernimmt ${pname(foe)} L${foe.level}, ${pname(me)} (L${me.level}) pausiert`);
-    return { command: Command.POKEMON, cursor: c.i };
+    return { command: Command.POKEMON, cursor: c.i, fixed: true };
   }
 
   function benchCandidates(s) {
@@ -542,6 +545,15 @@
   }
 
   function chooseCommand(s, phase) {
+    ap.lastCmdCtx = null;
+    const ruleCmd = ruleCommand(s, phase);
+    const ctx = ap.lastCmdCtx;
+    if (!ctx) return ruleCmd;
+    return netChoose(s, phase, ruleCmd, ctx);
+  }
+
+  /** Zug nach den festen Regeln (Autopilot 1.x). Dient dem Netz als Lehrer und Rueckfall. */
+  function ruleCommand(s, phase) {
     const fieldIndex = phase.getFieldIndex();
     const me = phase.getPokemon();
     const foes = s.getEnemyField().filter(p => p?.isActive(true));
@@ -557,6 +569,7 @@
     if (ap.turnState.size > 50) ap.turnState.delete(ap.turnState.keys().next().value);
 
     const moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
+    ap.lastCmdCtx = { me, foes, ally, moves, battle };
 
     // 1) Angriffe bewerten
     let best = null;
@@ -1498,6 +1511,481 @@
     };
   }
 
+
+  // ---------------------------------------------------------------------------
+  // Neuronales Netz fuer Kampfzuege (ab 2.0)
+  //
+  // Fuer jeden moeglichen Zug (Attacke auf Ziel, Wechsel) werden 40 Werte gebildet:
+  // 18 zur Kampflage, 22 zum Zug selbst. Ein kleines Netz 40 -> 64 -> 32 -> 1 bewertet jeden Zug.
+  // Phase 1 "abschauen": Der Regel-Bot spielt, das Netz lernt seine Wahl vorherzusagen und
+  // zugleich, was die Zuege eingebracht haben. Phase 2 "selbst": Das Netz waehlt die Zuege.
+  // Gewichte: netz.json, Zug-Speicher: netz-puffer.json (neben lerndaten.json).
+  // ---------------------------------------------------------------------------
+  const NET_FORMAT = 1;
+  const NET_SIZES = [40, 64, 32, 1];
+  const NET_CFG = {
+    takeoverSamples: 3000, // so viele Zuege abschauen, bevor das Netz uebernehmen darf ...
+    takeoverAgree: 0.8, // ... und so oft muss es gleich waehlen wie der Regel-Bot
+    explore: 0.05, // Anteil bewusst ausprobierter Zuege in Phase 2
+    gamma: 0.85, // wie stark spaetere Ereignisse der Welle einem Zug angerechnet werden
+    margin: 0.3, // Abstand, um den der Regel-Zug in Phase 1 vorn liegen soll
+    lr: 0.001,
+    batch: 32,
+    stepsPerWave: 24,
+    bufferMax: 20000,
+    bufferSave: 6000,
+    fallbackRuns: 30, // so viele Netz-Runs, bevor verglichen wird ...
+    fallbackRatio: 0.7, // ... faellt der Median darunter (Anteil vom Regel-Bot), zurueck in Phase 1
+  };
+
+  function mlpNew(sizes) {
+    const layers = [];
+    for (let l = 0; l < sizes.length - 1; l++) {
+      const nin = sizes[l];
+      const nout = sizes[l + 1];
+      const W = new Float64Array(nin * nout);
+      const sd = Math.sqrt(2 / nin) * (l === sizes.length - 2 ? 0.1 : 1);
+      for (let i = 0; i < W.length; i++) W[i] = gauss() * sd;
+      layers.push({ nin, nout, W, b: new Float64Array(nout) });
+    }
+    return layers;
+  }
+
+  function mlpForward(layers, x) {
+    const acts = [x];
+    let a = x;
+    for (let l = 0; l < layers.length; l++) {
+      const { nin, nout, W, b } = layers[l];
+      const z = new Float64Array(nout);
+      for (let o = 0; o < nout; o++) {
+        let sum = b[o];
+        const row = o * nin;
+        for (let i = 0; i < nin; i++) sum += W[row + i] * a[i];
+        z[o] = l < layers.length - 1 ? (sum > 0 ? sum : 0) : sum;
+      }
+      acts.push(z);
+      a = z;
+    }
+    return { acts, out: a[0] };
+  }
+
+  function mlpBackward(layers, acts, dOut, grads) {
+    let delta = new Float64Array([dOut]);
+    for (let l = layers.length - 1; l >= 0; l--) {
+      const { nin, nout, W } = layers[l];
+      const a = acts[l];
+      const g = grads[l];
+      const prev = new Float64Array(nin);
+      for (let o = 0; o < nout; o++) {
+        const d = delta[o];
+        if (d === 0) continue;
+        const row = o * nin;
+        g.b[o] += d;
+        for (let i = 0; i < nin; i++) {
+          g.W[row + i] += d * a[i];
+          prev[i] += d * W[row + i];
+        }
+      }
+      if (l > 0) for (let i = 0; i < nin; i++) if (a[i] <= 0) prev[i] = 0; // ReLU
+      delta = prev;
+    }
+  }
+
+  function zeroGrads(layers) {
+    return layers.map(L => ({ W: new Float64Array(L.W.length), b: new Float64Array(L.b.length) }));
+  }
+
+  function adamStep(net, grads, scale) {
+    const lr = NET_CFG.lr;
+    const b1 = 0.9;
+    const b2 = 0.999;
+    net.adamT = (net.adamT ?? 0) + 1;
+    const c1 = 1 - b1 ** net.adamT;
+    const c2 = 1 - b2 ** net.adamT;
+    if (!net.adam) net.adam = net.layers.map(L => ({ mW: new Float64Array(L.W.length), vW: new Float64Array(L.W.length), mb: new Float64Array(L.b.length), vb: new Float64Array(L.b.length) }));
+    net.layers.forEach((L, l) => {
+      const A = net.adam[l];
+      const g = grads[l];
+      const upd = (P, G, M, V) => {
+        for (let i = 0; i < P.length; i++) {
+          const gi = clamp(G[i] * scale, -5, 5);
+          M[i] = b1 * M[i] + (1 - b1) * gi;
+          V[i] = b2 * V[i] + (1 - b2) * gi * gi;
+          P[i] -= (lr * (M[i] / c1)) / (Math.sqrt(V[i] / c2) + 1e-8);
+        }
+      };
+      upd(L.W, g.W, A.mW, A.vW);
+      upd(L.b, g.b, A.mb, A.vb);
+    });
+  }
+
+  function freshNet() {
+    return {
+      format: NET_FORMAT,
+      sizes: NET_SIZES,
+      layers: mlpNew(NET_SIZES),
+      mode: "abschauen", // oder "selbst"
+      samples: 0, // gesehene Zuege insgesamt
+      agree: 0, // gleitender Anteil: Netz waehlt wie der Regel-Bot
+      syncVersion: 0,
+      ruleWaves: [], // Wellen der letzten Runs, in denen der Regel-Bot spielte
+      netWaves: [], // Wellen der letzten Runs, in denen das Netz spielte
+      switches: [], // Wechsel zwischen den Phasen (Protokoll)
+    };
+  }
+
+  function netToJson(net) {
+    const r5 = v => Math.round(v * 1e5) / 1e5;
+    return JSON.stringify({
+      format: NET_FORMAT,
+      sizes: net.sizes,
+      layers: net.layers.map(L => ({ W: Array.from(L.W, r5), b: Array.from(L.b, r5) })),
+      mode: net.mode,
+      samples: net.samples,
+      agree: Math.round(net.agree * 1000) / 1000,
+      syncVersion: net.syncVersion,
+      ruleWaves: net.ruleWaves,
+      netWaves: net.netWaves,
+      switches: net.switches,
+      trainedSince: net.trainedSince ?? 0,
+      // nur fuer das Zusammenfuehren in der App: was seit dem letzten Abgleich neu ist
+      deltaSamples: net.deltaSamples ?? 0,
+      newRuns: net.newRuns ?? [],
+    });
+  }
+
+  function netFromJson(raw) {
+    const o = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!o || o.format !== NET_FORMAT || JSON.stringify(o.sizes) !== JSON.stringify(NET_SIZES)) return null;
+    const layers = o.layers.map((L, l) => ({ nin: NET_SIZES[l], nout: NET_SIZES[l + 1], W: Float64Array.from(L.W), b: Float64Array.from(L.b) }));
+    return { ...freshNet(), ...o, layers, adam: null, adamT: 0, deltaSamples: 0, newRuns: [] };
+  }
+
+  const bridge = () => window.pokerogueDesktop?.autopilot;
+
+  async function loadNet() {
+    let net = null;
+    try {
+      // Aeltere App-Versionen kennen loadFile noch nicht: dann liegen die Gewichte im Browser-Speicher.
+      const raw = bridge()?.loadFile ? await bridge().loadFile("netz.json") : localStorage.getItem("pokerogueDesktopAutopilotNet");
+      if (raw) net = netFromJson(raw);
+    } catch (e) {
+      log(`Netz nicht lesbar, starte neu: ${e.message}`, "warn");
+    }
+    ap.net = net ?? freshNet();
+    ap.buffer = [];
+    try {
+      const raw = bridge()?.loadFile ? await bridge().loadFile("netz-puffer.json") : null;
+      const arr = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(arr)) ap.buffer = arr.filter(x => Array.isArray(x?.X));
+    } catch {}
+    log(`Netz geladen: Phase ${ap.net.mode}, ${ap.net.samples} Zuege gesehen, Uebereinstimmung ${(ap.net.agree * 100).toFixed(0)} %, Speicher ${ap.buffer.length}`);
+  }
+
+  /**
+   * Gewichte speichern. Im Trainingsmodus mit mehreren Fenstern fuehrt die App die Netze
+   * zusammen (Mittelwert) und gibt das gemeinsame Netz zurueck.
+   */
+  async function saveNet({ withBuffer = false } = {}) {
+    if (!ap.net) return;
+    const net = ap.net;
+    const raw = netToJson(net);
+    try {
+      if (bridge()?.syncNet) {
+        const merged = await bridge().syncNet(raw);
+        if (merged) {
+          const m = netFromJson(merged);
+          if (m) {
+            // Adam-Zustand behalten, Gewichte und Zaehler vom gemeinsamen Netz uebernehmen
+            net.layers.forEach((L, l) => {
+              L.W.set(m.layers[l].W);
+              L.b.set(m.layers[l].b);
+            });
+            for (const k of ["mode", "samples", "agree", "syncVersion", "ruleWaves", "netWaves", "switches"]) net[k] = m[k];
+            net.deltaSamples = 0;
+            net.newRuns = [];
+          }
+        }
+      } else {
+        localStorage.setItem("pokerogueDesktopAutopilotNet", raw);
+      }
+      if (withBuffer && bridge()?.saveFile) {
+        const r2 = v => Math.round(v * 100) / 100;
+        const keep = ap.buffer.slice(-NET_CFG.bufferSave).map(e => ({ ...e, X: e.X.map(x => Array.from(x, r2)) }));
+        await bridge().saveFile("netz-puffer.json", JSON.stringify(keep));
+      }
+    } catch (e) {
+      log(`Netz konnte nicht gespeichert werden: ${e.message}`, "warn");
+    }
+  }
+
+  const c2 = v => clamp(Number.isFinite(v) ? v : 0, -2, 2);
+
+  /** 18 Werte zur Kampflage (gleich fuer alle Zuege dieser Runde). */
+  function stateFeatures(s, me, foes, battle) {
+    const foe = foes[0];
+    const bench = benchCandidates(s);
+    const myMatch = matchup(me, foes);
+    let bestBench = -2;
+    for (const c of bench) bestBench = Math.max(bestBench, matchup(c.p, foes));
+    return [
+      me.getHpRatio(),
+      me.level / 100,
+      c2((me.level - foe.level) / 20),
+      foes.some(f => safe(() => f.isBoss(), false)) ? 1 : 0,
+      battle.battleType === BattleType.TRAINER ? 1 : 0,
+      battle.double ? 1 : 0,
+      battle.waveIndex / MAX_WAVE,
+      Math.min(battle.turn, 10) / 10,
+      c2(threatFromAll(me, foes)),
+      foes.some(f => !movesFirst(me, f, { priority: 0 })) ? 1 : 0,
+      bench.length / 5,
+      me.status ? 1 : 0,
+      safe(() => me.getStatStage(Stat.ATK), 0) / 6,
+      safe(() => me.getStatStage(Stat.SPATK), 0) / 6,
+      safe(() => me.getStatStage(Stat.SPD), 0) / 6,
+      me === safe(() => carryOf(s), null) ? 1 : 0,
+      bench.length ? c2(bestBench - myMatch) : 0,
+      c2(myMatch),
+    ];
+  }
+
+  function inflictsStatus(me, move, target) {
+    if (move.category !== MoveCategory.STATUS || !target) return 0;
+    const attr = safe(() => move.getAttrs("StatusEffectAttr").find(a => !a.selfTarget), null);
+    if (!attr || target.status) return 0;
+    return safe(() => target.canSetStatus(attr.effect, true, false, me), false) ? 1 : 0;
+  }
+
+  /** Alle moeglichen Zuege mit ihren 22 Aktions-Werten. */
+  function netCandidates(s, me, foes, ally, moves) {
+    const out = [];
+    for (const m of moves) {
+      const move = m.move;
+      const targets = isSpread(move) || move.category === MoveCategory.STATUS && selfBoostMove(move) ? [foes[0]] : foes;
+      for (const t of targets) {
+        const r = moveScore(me, move, t, foes, ally);
+        const pp = safe(() => 1 - m.pm.ppUsed / Math.max(1, m.pm.getMovePp()), 1);
+        const healMove = move.category === MoveCategory.STATUS && hasAttr(move, "HealAttr") ? 1 : 0;
+        const self = selfBoostMove(move) || healMove;
+        out.push({
+          cmd: { command: Command.FIGHT, cursor: m.index, target: self ? me.getBattlerIndex() : t.getBattlerIndex() },
+          label: `${moveName(move)}${foes.length > 1 && !self ? ` -> ${pname(t)}` : ""}`,
+          a: [
+            1, 0,
+            c2(Math.max(-1, r.score)), r.ko ? 1 : 0, movesFirst(me, t, move) ? 1 : 0, accuracyOf(move),
+            move.category === MoveCategory.PHYSICAL ? 1 : 0, move.category === MoveCategory.SPECIAL ? 1 : 0, move.category === MoveCategory.STATUS ? 1 : 0,
+            selfBoostMove(move) ? 1 : 0, healMove, inflictsStatus(me, move, t),
+            t.getHpRatio(), safe(() => t.isBoss(), false) ? 1 : 0, pp, isSpread(move) ? 1 : 0, t.status ? 1 : 0,
+            0, 0, 0, 0, 0,
+          ],
+        });
+      }
+    }
+    if (!safe(() => me.isTrapped([]), false)) {
+      const carryMon = safe(() => carryOf(s), null);
+      for (const c of benchCandidates(s)) {
+        out.push({
+          cmd: { command: Command.POKEMON, cursor: c.i },
+          label: `Wechsel zu ${pname(c.p)}`,
+          a: [
+            0, 1,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            c2(matchup(c.p, foes)), c2(threatFromAll(c.p, foes)), c.p.getHpRatio(), c2((c.p.level - me.level) / 20), c.p === carryMon ? 1 : 0,
+          ],
+        });
+      }
+    }
+    return out;
+  }
+
+  function sameCmd(a, b) {
+    if (a.command !== b.command || a.cursor !== b.cursor) return false;
+    if (a.command !== Command.FIGHT || a.target === undefined || b.target === undefined) return true;
+    return a.target === b.target;
+  }
+
+  /** Spielstand-Bilanz der Welle: eigene KP zaehlen positiv, gegnerische negativ. */
+  function battleSnap(s) {
+    const frac = p => (p && !p.isFainted() ? p.getHpRatio() : 0);
+    const mine = safe(() => s.getPlayerParty().reduce((a, p) => a + frac(p) * 1.2 + (p.isFainted() ? 0 : 0.5), 0), 0);
+    const foes = safe(() => s.getEnemyParty().reduce((a, p) => a + frac(p) + (p.isFainted() ? 0 : 0.3), 0), 0);
+    return { mine, foes };
+  }
+
+  /**
+   * Entscheidet einen Kampfzug: Phase 1 nimmt den Zug des Regel-Bots, Phase 2 den bestbewerteten
+   * Zug des Netzes. In beiden Phasen wird der Zug fuer das Lernen gemerkt.
+   */
+  function netChoose(s, phase, ruleCmd, ctx) {
+    const net = ap.net;
+    if (!net || ap.netOff) return ruleCmd;
+    if (ruleCmd.command === Command.BALL || ruleCmd.fixed) return ruleCmd; // Fangen und Training bleiben Regeln
+    const { me, foes, ally, moves, battle } = ctx;
+    if (!foes.length || !moves.length) return ruleCmd;
+    let cands;
+    let state;
+    try {
+      cands = netCandidates(s, me, foes, ally, moves);
+      // Im Doppelkampf nicht beide Plaetze zum selben Pokemon wechseln lassen
+      const taken = ap.netSwitchTaken;
+      if (taken && taken.key === `${battle.waveIndex}:${battle.turn}`) {
+        cands = cands.filter(c => !(c.cmd.command === Command.POKEMON && c.cmd.cursor === taken.cursor));
+      }
+      if (cands.length < 2) return ruleCmd;
+      state = stateFeatures(s, me, foes, battle);
+    } catch (e) {
+      log(`Netz: Merkmale nicht berechenbar (${e.message})`, "warn");
+      return ruleCmd;
+    }
+    const ruleIdx = cands.findIndex(c => sameCmd(c.cmd, ruleCmd));
+    if (ruleIdx < 0) return ruleCmd;
+    const X = cands.map(c => Float64Array.from([...state, ...c.a]));
+    const q = X.map(x => mlpForward(net.layers, x).out);
+    let best = 0;
+    for (let i = 1; i < q.length; i++) if (q[i] > q[best]) best = i;
+    net.agree = net.agree * 0.995 + (best === ruleIdx ? 0.005 : 0);
+    net.samples++;
+    net.deltaSamples = (net.deltaSamples ?? 0) + 1;
+
+    let chosen = ruleIdx;
+    if (net.mode === "selbst") {
+      chosen = best;
+      if (rnd() < NET_CFG.explore) {
+        // Ausprobieren: zufaellig unter den drei besten
+        const order = q.map((v, i) => i).sort((a, b) => q[b] - q[a]).slice(0, 3);
+        chosen = order[Math.floor(rnd() * order.length)];
+      }
+      if (chosen !== ruleIdx) log(`W${battle.waveIndex} T${battle.turn} Netz: ${cands[chosen].label} (${q[chosen].toFixed(2)}) statt Regel ${cands[ruleIdx].label} (${q[ruleIdx].toFixed(2)})`);
+      ap.runNetDecisions = (ap.runNetDecisions ?? 0) + 1;
+    } else if (net.samples >= NET_CFG.takeoverSamples && net.agree >= NET_CFG.takeoverAgree && !ap.run?.netMode) {
+      // Uebernahme erst beim naechsten Run, damit Runs sauber verglichen werden koennen
+      ap.netTakeoverPending = true;
+    }
+
+    const traj = netTraj(s);
+    traj.steps.push({ X, rule: ruleIdx, chosen, snap: battleSnap(s) });
+    const c = cands[chosen];
+    if (c.cmd.command === Command.POKEMON) ap.netSwitchTaken = { key: `${battle.waveIndex}:${battle.turn}`, cursor: c.cmd.cursor };
+    return { ...c.cmd, why: `${c.label}${net.mode === "selbst" ? " [Netz]" : ""}` };
+  }
+
+  function netTraj(s) {
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    if (!ap.traj || ap.traj.wave !== wave) {
+      if (ap.traj) netFinishWave(ap.traj, { cleared: true });
+      ap.traj = { wave, steps: [] };
+    }
+    return ap.traj;
+  }
+
+  /** Welle zu Ende: Belohnungen verteilen, Zuege in den Speicher, kurz trainieren. */
+  function netFinishWave(traj, { cleared = false, lost = false } = {}) {
+    if (!traj || !traj.steps.length || !ap.net) return;
+    const s = scene();
+    const steps = traj.steps;
+    const end = battleSnap(s);
+    const r = [];
+    for (let k = 0; k < steps.length; k++) {
+      const a = steps[k].snap;
+      let b;
+      if (k + 1 < steps.length) b = steps[k + 1].snap;
+      else b = { mine: lost ? 0 : end.mine, foes: 0 };
+      // Bei einer neuen Welle sind schon die naechsten Gegner da: Gegnerseite dann als besiegt werten
+      if (k + 1 === steps.length && !cleared && !lost) b = { mine: end.mine, foes: a.foes };
+      let rew = (b.mine - a.mine) - (b.foes - a.foes);
+      if (k + 1 === steps.length) rew += cleared ? 1 : lost ? -5 : 0;
+      r.push(rew);
+    }
+    let G = 0;
+    for (let k = steps.length - 1; k >= 0; k--) {
+      G = r[k] + NET_CFG.gamma * G;
+      ap.buffer.push({ X: steps[k].X, rule: steps[k].rule, chosen: steps[k].chosen, G: Math.round(G * 1000) / 1000 });
+    }
+    if (ap.buffer.length > NET_CFG.bufferMax) ap.buffer.splice(0, ap.buffer.length - NET_CFG.bufferMax);
+    traj.steps = [];
+    netTrain(NET_CFG.stepsPerWave);
+  }
+
+  /** Einige Lernschritte auf zufaelligen Zuegen aus dem Speicher. */
+  function netTrain(steps) {
+    const net = ap.net;
+    const buf = ap.buffer;
+    if (!net || buf.length < NET_CFG.batch) return;
+    const wImit = net.mode === "abschauen" ? 1 : 0.3;
+    let loss = 0;
+    for (let st = 0; st < steps; st++) {
+      const grads = zeroGrads(net.layers);
+      for (let b = 0; b < NET_CFG.batch; b++) {
+        const e = buf[Math.floor(rnd() * buf.length)];
+        const passes = e.X.map(x => mlpForward(net.layers, x instanceof Float64Array ? x : Float64Array.from(x)));
+        const q = passes.map(p => p.out);
+        const d = new Float64Array(q.length);
+        // Wert-Lernen: Bewertung des gespielten Zuges soll zum Ertrag passen (Huber)
+        const diff = q[e.chosen] - e.G;
+        d[e.chosen] += clamp(diff, -1, 1);
+        loss += Math.min(diff * diff, Math.abs(diff));
+        // Abschauen: Regel-Zug soll um "margin" vor allen anderen liegen
+        let top = -Infinity;
+        let topI = e.rule;
+        for (let i = 0; i < q.length; i++) {
+          const v = q[i] + (i === e.rule ? 0 : NET_CFG.margin);
+          if (v > top) {
+            top = v;
+            topI = i;
+          }
+        }
+        if (topI !== e.rule) {
+          d[topI] += wImit;
+          d[e.rule] -= wImit;
+        }
+        for (let i = 0; i < q.length; i++) if (d[i] !== 0) mlpBackward(net.layers, passes[i].acts, d[i], grads);
+      }
+      adamStep(net, grads, 1 / NET_CFG.batch);
+    }
+    net.trainedSince = (net.trainedSince ?? 0) + steps;
+    net.lastLoss = loss / (steps * NET_CFG.batch);
+  }
+
+  /** Run zu Ende: Ergebnis der Phase verbuchen, ggf. Phase wechseln, speichern. */
+  function netFinishRun(wave, lost) {
+    const net = ap.net;
+    if (!net) return;
+    if (ap.traj) netFinishWave(ap.traj, { lost });
+    ap.traj = null;
+    const list = ap.run?.netMode ? net.netWaves : net.ruleWaves;
+    list.push(wave);
+    if (list.length > 60) list.splice(0, list.length - 60);
+    (net.newRuns ||= []).push({ wave, net: !!ap.run?.netMode });
+    const median = a => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : 0);
+    if (net.mode === "selbst" && net.netWaves.length >= NET_CFG.fallbackRuns) {
+      const mNet = median(net.netWaves.slice(-NET_CFG.fallbackRuns));
+      const mRule = median(net.ruleWaves.slice(-NET_CFG.fallbackRuns));
+      if (mRule > 0 && mNet < mRule * NET_CFG.fallbackRatio) {
+        net.mode = "abschauen";
+        net.agree = 0;
+        net.netWaves = [];
+        net.switches.push({ date: new Date().toISOString(), to: "abschauen", mNet, mRule });
+        log(`Netz faellt zurueck in Phase 1: Median Welle ${mNet} gegenueber Regel-Bot ${mRule}`, "warn");
+      }
+    }
+    if (net.mode === "abschauen" && ap.netTakeoverPending) {
+      net.mode = "selbst";
+      net.switches.push({ date: new Date().toISOString(), to: "selbst", samples: net.samples, agree: net.agree });
+      log(`Netz uebernimmt die Kampfzuege (Uebereinstimmung ${(net.agree * 100).toFixed(0)} % nach ${net.samples} Zuegen)`);
+    }
+    ap.netTakeoverPending = false;
+    netTrain(NET_CFG.stepsPerWave * 4);
+    saveNet({ withBuffer: true });
+  }
+
+  function netStatus() {
+    const n = ap.net;
+    if (!n) return "Netz: nicht geladen";
+    const phase = n.mode === "selbst" ? "spielt selbst" : `schaut ab (${Math.min(n.samples, NET_CFG.takeoverSamples)}/${NET_CFG.takeoverSamples})`;
+    return `Netz: ${phase}, Uebereinstimmung ${(n.agree * 100).toFixed(0)} %`;
+  }
+
   // ---------------------------------------------------------------------------
   // Hauptschleife
   // ---------------------------------------------------------------------------
@@ -1531,7 +2019,7 @@
         if (ap.lastActionKey === key) ap.sameActionCount++;
         else ap.sameActionCount = 0;
         ap.lastActionKey = key;
-        if (ap.sameActionCount > 40) {
+        if (ap.sameActionCount > 40 && now - ap.lastChange > 4000) {
           ap.stuckCount = (ap.stuckCount ?? 0) + 1;
           log(`Haengt fest bei ${key}, versuche Abbrechen`, "warn");
           safe(() => press(h, Button.CANCEL));
@@ -1576,7 +2064,7 @@
     try {
       sessionStorage.setItem("pokerogueAutopilotResume", JSON.stringify([...recent, Date.now()]));
     } catch {}
-    saveMemory().finally(() => location.reload());
+    Promise.allSettled([saveMemory(), saveNet({ withBuffer: true })]).finally(() => location.reload());
     return true;
   }
 
@@ -1593,6 +2081,11 @@
     const wave = safe(() => s.currentBattle.waveIndex, 0);
     if (wave && wave !== ap.lastWave) {
       ap.lastWave = wave;
+      if (ap.traj && ap.traj.wave !== wave) {
+        safe(() => netFinishWave(ap.traj, { cleared: true }));
+        ap.traj = null;
+      }
+      if (wave % 10 === 0) saveNet();
       const run = ensureRun();
       run.wave = wave;
       const biome = safe(() => s.arena.biomeId, null);
@@ -2058,7 +2551,7 @@
     const s = scene();
     const wave = safe(() => s.currentBattle.waveIndex, 0);
     const mem = ap.memory;
-    return `Autopilot ${ap.running ? "AN" : "AUS"} (v${VERSION}) | Welle ${wave || "-"} | Runs ${mem?.runs.length ?? 0} | Beste Welle ${mem?.bestWave ?? 0}${mem?.wins ? ` | Siege ${mem.wins}` : ""}`;
+    return `Autopilot ${ap.running ? "AN" : "AUS"} (v${VERSION}) | Welle ${wave || "-"} | Runs ${mem?.runs.length ?? 0} | Beste Welle ${mem?.bestWave ?? 0}${mem?.wins ? ` | Siege ${mem.wins}` : ""} | ${netStatus()}${ap.training ? ` | Training ${ap.training.id}` : ""}`;
   }
 
   let lastOverlay = 0;
@@ -2095,8 +2588,24 @@
       enableTutorials: false,
       battleStyle: 1, // SET: keine Wechsel-Frage zu Kampfbeginn
     },
-    display: { enableMoveAnimations: false, showStatsOnLevelUp: false },
+    display: {
+      enableMoveAnimations: false,
+      showStatsOnLevelUp: false,
+      // ab 2.0: weitere Einblendungen und Rechenarbeit abschalten
+      damageNumbersMode: 0, // OFF
+      enableMoveInfo: false,
+      showArenaFlyout: false,
+      showMovesetFlyout: false,
+      showTimeOfDayWidget: false,
+      timeOfDayAnimation: 0, // EaseType.NONE
+      showBgmBar: false,
+      typeHintsMode: 0, // OFF
+      candyUpgradeNotificationMode: 0, // OFF
+      enableFusionPaletteSwaps: false,
+    },
   };
+  // ab 2.0: Ei-Schluepfen ueberspringen, keine Rueckfrage "Attacke nicht lernen?"
+  Object.assign(FAST_SETTINGS.general, { eggSkipPreference: 2 /* ALWAYS */, levelMoveConfirmation: false });
   ap.fast = true; // Schnelldurchlauf an/aus
   ap.timeScale = 4; // zusaetzlicher Zeitraffer fuer Animationen, Texte und Wartezeiten
 
@@ -2175,7 +2684,7 @@
 
   /** Wartezeit des Autopiloten, im Schnelldurchlauf verkuerzt. */
   function ms(x) {
-    return ap.fast ? Math.max(60, Math.round(x / ap.timeScale)) : x;
+    return ap.fast ? Math.max(ap.training ? 25 : 40, Math.round(x / ap.timeScale)) : x;
   }
 
   ap.start = async () => {
@@ -2189,7 +2698,7 @@
     ap.stopReason = "";
     ap.lastChange = Date.now();
     applyFastMode();
-    ap.timer = setInterval(tick, 100);
+    ap.timer = setInterval(tick, ap.training ? 40 : 60);
     log(`Autopilot gestartet (Strategie: ${JSON.stringify(roundParams(P()))})`);
     return true;
   };
@@ -2205,6 +2714,7 @@
     if (was) {
       log(`Autopilot gestoppt${reason ? `: ${reason}` : ""}`);
       saveMemory();
+      saveNet({ withBuffer: true });
     }
     updateOverlay();
     return true;
@@ -2217,6 +2727,23 @@
     if (ap.running) applyFastMode();
     log(`Schnelldurchlauf ${ap.fast ? `an (x${ap.timeScale})` : "aus"}`);
   };
+  /** Trainingsfenster der App (mehrere Runs gleichzeitig): schneller, ohne Anzeige. */
+  ap.setTraining = (id, { timeScale = 10 } = {}) => {
+    ap.training = { id };
+    ap.fast = true;
+    ap.timeScale = clamp(Number(timeScale) || 10, 1, 20);
+    if (ap.running) {
+      clearInterval(ap.timer);
+      ap.timer = setInterval(tick, 40);
+      applyFastMode();
+    }
+    log(`Trainingsfenster ${id}: Zeitraffer x${ap.timeScale}`);
+  };
+  ap.setNetEnabled = on => {
+    ap.netOff = !on;
+    log(`Netz ${on ? "an" : "aus (nur Regel-Bot)"}`);
+  };
+  ap.saveNet = () => saveNet({ withBuffer: true });
   ap.statusLine = statusLine;
   ap.destroyOverlay = destroyOverlay;
   ap.saveMemory = saveMemory;
@@ -2232,6 +2759,10 @@
     bestWave: ap.memory?.bestWave ?? 0,
     wins: ap.memory?.wins ?? 0,
     params: ap.memory ? roundParams(P()) : null,
+    net: ap.net
+      ? { mode: ap.net.mode, samples: ap.net.samples, agree: Math.round(ap.net.agree * 100), buffer: ap.buffer?.length ?? 0, loss: ap.net.lastLoss ?? null, ruleWaves: ap.net.ruleWaves.slice(-30), netWaves: ap.net.netWaves.slice(-30) }
+      : null,
+    training: ap.training?.id ?? null,
     log: ap.log.slice(-20),
   });
 

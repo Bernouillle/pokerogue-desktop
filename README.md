@@ -33,8 +33,9 @@ dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter,
 - Ohne laufenden Run startet er selbst einen neuen Classic-Run, waehlt Starter und einen **freien** Speicherplatz.
   Sind alle 5 Plaetze belegt, haelt er an. Nach einer Niederlage beginnt er den naechsten Run, nach einem Sieg haelt er an.
 - **Status ...** zeigt gespielte Runs, beste Welle und die aktuellen Strategiewerte.
-- **Schnelldurchlauf**: Waehrend der Autopilot laeuft, spielt das Spiel etwa 4x schneller (Animationen aus, Ton aus).
-  Diese Einstellungen gelten nur zur Laufzeit und werden beim Stoppen zurueckgesetzt.
+- **Schnelldurchlauf**: Waehrend der Autopilot laeuft, spielt das Spiel etwa 4x schneller (Animationen aus, Ton aus,
+  Ei-Schluepfen uebersprungen, Schadenszahlen und Einblendungen aus). Diese Einstellungen gelten nur zur Laufzeit und
+  werden beim Stoppen zurueckgesetzt.
 
 ### Taktik
 
@@ -46,6 +47,34 @@ dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter,
   und Typen nicht doppelt vorkommen.
 - **Items** werden nach ihrer Wirkung bewertet (Heilung nach fehlender KP, Typ-Verstaerker passend zur besten
   Attacke, Bonbons an den Hauptträger usw.).
+
+### Neuronales Netz fuer Kampfzuege (ab 2.0)
+
+Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet
+jeden moeglichen Kampfzug: jede Attacke auf jedes Ziel und jeden Wechsel. Der bestbewertete Zug wird gespielt.
+
+- **Phase 1, abschauen**: Der Regel-Bot spielt, das Netz rechnet mit und lernt seine Wahl vorherzusagen und zugleich,
+  was die Zuege eingebracht haben (Schaden, K.O., geschaffte Welle, verlorener Run).
+- **Phase 2, selbst spielen**: Nach mindestens 3.000 gesehenen Zuegen und 80 % Uebereinstimmung uebernimmt das Netz
+  ab dem naechsten Run. Etwa 5 % der Zuege probiert es bewusst anders aus. Faellt es ueber 30 Runs deutlich hinter
+  den Regel-Bot zurueck (Median unter 70 %), geht es zurueck in Phase 1.
+- Fangen, Training, Items, Laden, Starter, Ei-Maschine und Menues bleiben beim Regel-Bot.
+- Gewichte: `netz.json`, letzte Zuege zum Weiterlernen: `netz-puffer.json` (beide im Autopilot-Ordner).
+- Uebersicht mit Grafik: siehe Projekt-Dokumentation "Autopilot 2.0: Aufbau des Netzes".
+
+### Training: mehrere Runs gleichzeitig
+
+Menue **Autopilot > Training (mehrere Runs gleichzeitig)** startet 2 bis 8 unsichtbare Spielfenster (empfohlen: Anzahl
+CPU-Kerne minus 1). Jedes Fenster spielt mit einer **Kopie** des Offline-Spielstands, der eigene Spielstand bleibt
+unveraendert. Die Fenster laufen mit Zeitraffer x10, eigenen Lerndaten (`lerndaten-training-N.json`) und eigenem
+Zug-Speicher, lernen aber alle in **dasselbe Netz** (`netz.json`; die App mittelt die Gewichte).
+
+- *Trainingsstatus ...* zeigt Welle und Runs je Fenster sowie den Stand des Netzes.
+- *Ein Trainingsfenster zeigen / verstecken* zum Zuschauen.
+- *Training beenden*, oder einfach das Spielfenster schliessen.
+- Start direkt per Verknuepfung: `"PokeRogue Desktop.exe" --training=4`.
+- Fortschritt in den Trainingsfenstern (Shinies, Eier, Freischaltungen) bleibt in den Kopien und zaehlt nicht fuer den
+  eigenen Spielstand.
 
 ### Shinies sammeln
 
@@ -79,6 +108,8 @@ Alles liegt in `%APPDATA%\PokeRogue Desktop\autopilot\` (Menue *Autopilot-Ordner
 | --- | --- |
 | `autopilot.js` | optional: eigene/neuere Version des Autopiloten |
 | `lerndaten.json` | das Gelernte (plus `lerndaten.bak.json` als vorige Fassung) |
+| `netz.json`, `netz-puffer.json` | Gewichte des Netzes und die letzten Kampfzuege (ab 2.0) |
+| `lerndaten-training-N.json`, `netz-puffer-training-N.json` | Daten der Trainingsfenster |
 | `aktualisiert\autopilot.js` | automatisch heruntergeladene neueste Version |
 
 - **Neue Version einsetzen**: `autopilot.js` in den Ordner legen (oder *Eigene Autopilot-Datei einsetzen ...*), dann
@@ -136,7 +167,8 @@ npm run dist         # Installer lokal nach release/ (nur unter Windows)
 | `src/updater.js` | Automatische Updates (electron-updater, GitHub Releases) |
 | `src/backup.js` | Sicherung und Wiederherstellung der Spielstaende |
 | `src/preload.js` | Schmale Schnittstelle `window.pokerogueDesktop` (Log, Lerndaten) |
-| `src/autopilot.js` | Laedt die Autopilot-Datei ins Spielfenster, Menue, Lerndaten |
+| `src/autopilot.js` | Laedt die Autopilot-Datei ins Spielfenster, Menue, Lerndaten, Netz zusammenfuehren |
+| `src/training.js` | Trainingsmodus: mehrere unsichtbare Spielfenster mit kopiertem Spielstand |
 | `autopilot/autopilot.js` | Der Autopilot selbst (eine austauschbare Datei) |
 | `pokerogue/` | Submodul: PokeRogue, Branch `main` |
 

@@ -38,8 +38,91 @@ function onlineScriptPath() {
   return path.join(dir, SCRIPT_NAME);
 }
 
-function memoryPath() {
-  return path.join(userDir(), MEMORY_NAME);
+// Trainingsfenster (mehrere Runs gleichzeitig): webContents.id -> Fensternummer.
+// Jedes Trainingsfenster hat eigene Lerndaten und einen eigenen Zug-Speicher; das Netz teilen sich alle.
+const trainingWorkers = new Map();
+
+function registerWorker(webContents, id) {
+  trainingWorkers.set(webContents.id, id);
+  webContents.once("destroyed", () => trainingWorkers.delete(webContents.id));
+}
+
+function workerOf(sender) {
+  return sender ? trainingWorkers.get(sender.id) : undefined;
+}
+
+function memoryPath(sender) {
+  const id = workerOf(sender);
+  return path.join(userDir(), id ? `lerndaten-training-${id}.json` : MEMORY_NAME);
+}
+
+const NET_NAME = "netz.json";
+const BUFFER_NAME = "netz-puffer.json";
+
+/** Erlaubte Dateien fuer loadFile/saveFile (keine beliebigen Pfade aus dem Spielfenster). */
+function netFilePath(name, sender) {
+  if (name === NET_NAME) return path.join(userDir(), NET_NAME);
+  if (name === BUFFER_NAME) {
+    const id = workerOf(sender);
+    return path.join(userDir(), id ? `netz-puffer-training-${id}.json` : BUFFER_NAME);
+  }
+  return null;
+}
+
+function writeAtomic(file, raw) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, raw);
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Netz aus einem Spiel- oder Trainingsfenster mit dem gespeicherten zusammenfuehren.
+ * Hat seit dem letzten Abgleich niemand anders gespeichert, gilt das eingehende Netz.
+ * Sonst werden die Gewichte gemittelt. Zaehler und Run-Ergebnisse werden addiert.
+ */
+function syncNet(raw) {
+  const incoming = JSON.parse(raw);
+  const file = path.join(userDir(), NET_NAME);
+  let stored = null;
+  try {
+    stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  const compatible =
+    stored && stored.format === incoming.format && JSON.stringify(stored.sizes) === JSON.stringify(incoming.sizes);
+  let merged;
+  if (!compatible) {
+    merged = { ...incoming, samples: incoming.samples ?? 0 };
+  } else {
+    merged = { ...stored };
+    if (incoming.syncVersion === stored.syncVersion) {
+      merged.layers = incoming.layers;
+    } else {
+      merged.layers = stored.layers.map((L, l) => ({
+        W: L.W.map((w, i) => (w + incoming.layers[l].W[i]) / 2),
+        b: L.b.map((w, i) => (w + incoming.layers[l].b[i]) / 2),
+      }));
+    }
+    merged.samples = (stored.samples ?? 0) + (incoming.deltaSamples ?? 0);
+    merged.agree = ((stored.agree ?? 0) + (incoming.agree ?? 0)) / 2;
+    merged.trainedSince = Math.max(stored.trainedSince ?? 0, incoming.trainedSince ?? 0);
+    // Phasenwechsel: wer mehr Wechsel kennt, ist neuer
+    if ((incoming.switches?.length ?? 0) > (stored.switches?.length ?? 0)) {
+      merged.mode = incoming.mode;
+      merged.switches = incoming.switches;
+      if (incoming.mode === "abschauen") merged.netWaves = [];
+    }
+    merged.ruleWaves = [...(merged.ruleWaves ?? [])];
+    merged.netWaves = [...(merged.netWaves ?? [])];
+    for (const r of incoming.newRuns ?? []) (r.net ? merged.netWaves : merged.ruleWaves).push(r.wave);
+    merged.ruleWaves = merged.ruleWaves.slice(-60);
+    merged.netWaves = merged.netWaves.slice(-60);
+  }
+  merged.syncVersion = (compatible ? stored.syncVersion ?? 0 : 0) + 1;
+  merged.deltaSamples = 0;
+  merged.newRuns = [];
+  const out = JSON.stringify(merged);
+  writeAtomic(file, out);
+  return out;
 }
 
 function readVersion(code) {
@@ -228,29 +311,69 @@ function attach(win, { autostart }) {
   });
 }
 
-function readMemory() {
+function readMemory(sender) {
   try {
-    return fs.readFileSync(memoryPath(), "utf8");
+    return fs.readFileSync(memoryPath(sender), "utf8");
   } catch {
     return null;
   }
 }
 
-function writeMemory(raw) {
+function writeMemory(raw, sender) {
   JSON.parse(raw); // nur gueltiges JSON speichern
-  const file = memoryPath();
+  const file = memoryPath(sender);
   const tmp = `${file}.tmp`;
   fs.writeFileSync(tmp, raw);
-  if (fs.existsSync(file)) fs.copyFileSync(file, path.join(userDir(), "lerndaten.bak.json"));
+  if (fs.existsSync(file) && !workerOf(sender)) fs.copyFileSync(file, path.join(userDir(), "lerndaten.bak.json"));
   fs.renameSync(tmp, file);
 }
 
 function registerIpc() {
-  ipcMain.handle("autopilot:load-memory", () => readMemory());
-  ipcMain.handle("autopilot:save-memory", (_e, raw) => {
+  ipcMain.handle("autopilot:load-memory", e => {
+    const own = readMemory(e.sender);
+    // Ein neues Trainingsfenster startet mit einer Kopie der normalen Lerndaten
+    return own ?? (workerOf(e.sender) ? readMemory() : null);
+  });
+  ipcMain.handle("autopilot:load-file", (e, name) => {
+    const file = netFilePath(name, e.sender);
+    if (!file) return null;
+    try {
+      return fs.readFileSync(file, "utf8");
+    } catch {
+      // Trainingsfenster ohne eigenen Zug-Speicher: mit dem normalen anfangen
+      if (name === BUFFER_NAME && workerOf(e.sender)) {
+        try {
+          return fs.readFileSync(path.join(userDir(), BUFFER_NAME), "utf8");
+        } catch {}
+      }
+      return null;
+    }
+  });
+  ipcMain.handle("autopilot:save-file", (e, name, raw) => {
+    const file = netFilePath(name, e.sender);
+    if (!file || typeof raw !== "string" || raw.length > 60_000_000) return false;
+    try {
+      JSON.parse(raw);
+      writeAtomic(file, raw);
+      return true;
+    } catch (err) {
+      log.warn(`${name} nicht gespeichert`, err);
+      return false;
+    }
+  });
+  ipcMain.handle("autopilot:sync-net", (_e, raw) => {
+    if (typeof raw !== "string" || raw.length > 5_000_000) return null;
+    try {
+      return syncNet(raw);
+    } catch (err) {
+      log.warn("Netz nicht gespeichert", err);
+      return null;
+    }
+  });
+  ipcMain.handle("autopilot:save-memory", (e, raw) => {
     if (typeof raw !== "string" || raw.length > 20_000_000) return false;
     try {
-      writeMemory(raw);
+      writeMemory(raw, e.sender);
       return true;
     } catch (err) {
       log.warn("Lerndaten nicht gespeichert", err);
@@ -352,7 +475,7 @@ async function showStatus(win) {
   dialog.showMessageBox(win, { type: "info", message: `Autopilot ${info()}`, detail });
 }
 
-function menu(getWin, { autostart, setAutostart }) {
+function menu(getWin, { autostart, setAutostart, extra = [] }) {
   const w = () => getWin();
   return {
     label: "Autopilot",
@@ -375,8 +498,9 @@ function menu(getWin, { autostart, setAutostart }) {
       { label: "Lerndaten exportieren ...", click: () => exportMemory(w()) },
       { label: "Lerndaten importieren ...", click: () => importMemory(w()) },
       { label: "Lerndaten zuruecksetzen ...", click: () => resetMemory(w()) },
+      ...(extra.length ? [{ type: "separator" }, ...extra] : []),
     ],
   };
 }
 
-module.exports = { attach, registerIpc, menu, toggle, userDir, resolveScript, info, updateFromRemote };
+module.exports = { registerWorker, inject, waitForGame, attach, registerIpc, menu, toggle, userDir, resolveScript, info, updateFromRemote };
