@@ -513,6 +513,9 @@
     const foe = foes[0];
     if (safe(() => foe.isBoss(), false) || me !== carryOf(s)) return null;
     if (safe(() => me.isTrapped([]), false)) return null;
+    // Nur trainieren, wenn der Hauptträger an der Levelgrenze steht: Dann geht ihm keine Erfahrung verloren.
+    // Vorher wuerde Training ihn bremsen (beim ersten Rivalen in Welle 8 muss er stark sein).
+    if (me.level < levelCap(s) - 1) return null;
     const cands = benchCandidates(s)
       .filter(({ p }) => p.level <= me.level - 4 && p.getHpRatio() >= 0.6 && p.level >= foe.level - 3)
       .map(c => {
@@ -700,7 +703,9 @@
   function partyNeeds(s) {
     const party = s.getPlayerParty();
     const fainted = party.filter(p => p.isFainted());
-    const hurt = party.filter(p => !p.isFainted() && p.getHpRatio() < P().healBelow);
+    const nextWave = safe(() => s.currentBattle.waveIndex, 0) + 1;
+    const healAt = isBigFight(nextWave) ? Math.max(P().healBelow, 0.8) : P().healBelow;
+    const hurt = party.filter(p => !p.isFainted() && p.getHpRatio() < healAt);
     const lowPp = party.filter(p => !p.isFainted() && p.getMoveset().some(m => m && m.getMovePp() - m.ppUsed <= 1));
     return { party, fainted, hurt, lowPp };
   }
@@ -856,7 +861,9 @@
         if (missing <= 0) continue;
         const healed = Math.min(missing, Math.max(pts, (pct / 100) * c.p.getMaxHp()));
         const importance = rank(c) === 0 ? 1.4 : rank(c) <= 2 ? 1 : 0.5;
-        const v = (healed / c.p.getMaxHp()) * 45 * importance * (c.p.getHpRatio() < P().healBelow ? 1.3 : 0.7);
+        const big = isBigFight(safe(() => s.currentBattle.waveIndex, 0) + 1);
+        const healAt = big ? Math.max(P().healBelow, 0.8) : P().healBelow;
+        const v = (healed / c.p.getMaxHp()) * 45 * importance * (c.p.getHpRatio() < healAt ? 1.3 : 0.7);
         if (!best || v > best.value) best = { value: v, target: c };
       }
       return best ?? { value: -6, target: null };
@@ -899,6 +906,8 @@
         let v = 0;
         if (ba.move.type === mt) v = r === 0 ? 34 : r === 1 ? 24 : 12;
         else if (usableMoves(c.p).some(m => m.move.type === mt && m.move.category !== MoveCategory.STATUS)) v = r === 0 ? 12 : 6;
+        // STAB: Attacken vom eigenen Typ machen 1,5x Schaden; ein passender Verstaerker lohnt sich auch spaeter
+        if (v && typesOf(c.p).includes(mt)) v += r === 0 ? 8 : 4;
         if (v && (!best || v > best.value)) best = { value: v, target: c };
       }
       return best ?? { value: 1, target: null };
@@ -972,9 +981,39 @@
     let v = itemRule(s, type).value;
     // Vor Boss-/Rivalenwellen (jede 10.) ist Heilung wichtiger
     const nextWave = safe(() => s.currentBattle.waveIndex, 0) + 1;
-    if (nextWave % 10 === 0 && /POTION|FULL_RESTORE|REVIVE|HpRestore|Revive/.test(id)) v *= 1.3;
+    // Vor Rivalen-, Arena-, Team- und Bosskaempfen soll das Team voll geheilt hineingehen
+    if (isBigFight(nextWave) && /POTION|FULL_RESTORE|REVIVE|HpRestore|Revive/.test(id)) v *= RIVAL_WAVES.includes(nextWave) ? 1.6 : 1.3;
     if (!shop) v += learnedBonus("items", id) * P().itemLearnWeight;
     return v;
+  }
+
+  /** Zuletzt gesehene Ladenpreise (steigen mit der Welle). */
+  function notePrices(shop) {
+    let revive = null;
+    let potion = null;
+    for (const so of shop) {
+      const cls = className(so.o.modifierTypeOption.type);
+      const cost = so.o.modifierTypeOption.cost;
+      if (!cost) continue;
+      if (cls === "PokemonReviveModifierType") revive = Math.min(revive ?? Infinity, cost);
+      if (cls === "PokemonHpRestoreModifierType") potion = Math.max(potion ?? 0, cost);
+    }
+    if (revive) ap.priceRevive = revive;
+    if (potion) ap.pricePotion = potion;
+  }
+
+  /**
+   * Geld, das fuer Heilung vor dem naechsten wichtigen Kampf (Rivale, Arena, Boss) zurueckgelegt wird:
+   * je naeher der Kampf, desto mehr (bis 2 Beleber + 3 Traenke).
+   */
+  function moneyReserve(s) {
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    let until = 1;
+    while (until < 12 && !isBigFight(wave + until)) until++;
+    const revive = ap.priceRevive ?? 0;
+    const potion = ap.pricePotion ?? 0;
+    const full = 2 * revive + 3 * potion;
+    return until <= 3 ? full : until <= 6 ? full / 2 : revive;
   }
 
   function handleModifierSelect(s, phase, h) {
@@ -986,18 +1025,22 @@
 
     // a) Laden: Heilung/Wiederbeleben kaufen, wenn noetig
     const shop = (h.shopOptionsRows ?? []).flatMap((row, r) => row.map((o, c) => ({ o, r, c })));
-    if (st.buys < 4 && shop.length) {
+    notePrices(shop);
+    const bigNext = isBigFight(safe(() => s.currentBattle.waveIndex, 0) + 1);
+    if (st.buys < (bigNext ? 6 : 4) && shop.length) {
       let pick = null;
       for (const so of shop) {
         const opt = so.o.modifierTypeOption;
         const cost = opt.cost ?? Infinity;
-        if (cost > money * 0.7) continue;
+        // Vor wichtigen Kaempfen darf das ganze Geld fuer Heilung drauf gehen, sonst hoechstens 70 %
+        if (cost > money * (bigNext ? 1 : 0.7)) continue;
         const id = typeId(opt.type);
         // Laden-Items haben im Spiel keine id, nur die Klasse (z. B. PokemonHpRestoreModifierType)
         if (!/POTION|FULL_RESTORE|REVIVE|ETHER|ELIXIR|FULL_HEAL|HpRestore|PpRestore|StatusHeal|Revive/.test(id)) continue;
         // Gleiche Item-Regeln wie bei Belohnungen, Preis im Verhaeltnis zum Geld abziehen
         const want = itemValue(s, opt, { shop: true }) - (cost / Math.max(1, money)) * 12;
-        if (want >= 12 && (!pick || want > pick.want)) pick = { ...so, want, id };
+        const minWant = isBigFight(safe(() => s.currentBattle.waveIndex, 0) + 1) ? 7 : 12;
+        if (want >= minWant && (!pick || want > pick.want)) pick = { ...so, want, id };
       }
       if (!pick && !st.shopLogged && partyNeeds(s).hurt.length) {
         st.shopLogged = true;
@@ -1033,7 +1076,9 @@
 
     // c) Neu wuerfeln, wenn alles schwach ist und genug Geld da ist
     const rerollCost = h.rerollCost ?? safe(() => phase.getRerollCost(s.lockModifierTiers), -1);
-    if (best.v < 10 && st.rerolled < 2 && rerollCost > 0 && money > rerollCost * P().rerollMoneyFactor) {
+    // Neu wuerfeln nur, wenn danach noch die Ruecklage fuer Heilung vor dem naechsten wichtigen Kampf bleibt
+    const reserve = moneyReserve(s);
+    if (best.v < 10 && st.rerolled < 2 && rerollCost > 0 && money > rerollCost * P().rerollMoneyFactor && money - rerollCost >= reserve) {
       st.rerolled++;
       log(`Belohnungen schwach (${scored.map(x => x.id).join(", ")}), wuerfle neu fuer ${rerollCost}`);
       h.setRowCursor(0);
@@ -1209,6 +1254,21 @@
   });
 
   /** Wirkungsfaktor eines Attackentyps gegen ein Pokemon mit den Typen defTypes (0, 0.25 ... 4). */
+  const RIVAL_TYPE_PRIOR = [
+    [T.Flug, 1.6],
+    [T.Normal, 1.2],
+    [T.Pflanze, 1.15],
+    [T.Feuer, 1.15],
+    [T.Wasser, 1.15],
+  ];
+
+  /** Feste Boss-/Trainerwellen im Classic-Modus (ClassicFixedBossWaves im Spiel). */
+  const RIVAL_WAVES = [8, 25, 55, 95, 145, 195];
+  const FIXED_BOSS_WAVES = new Set([5, ...RIVAL_WAVES, 35, 62, 64, 66, 112, 114, 115, 164, 165, 182, 184, 186, 188, 190]);
+  function isBigFight(wave) {
+    return wave % 10 === 0 || FIXED_BOSS_WAVES.has(wave);
+  }
+
   function typeEff(atk, defTypes) {
     if (atk < 0 || atk > 17) return 1;
     return defTypes.reduce((m, d) => (d >= 0 && d <= 17 ? m * TYPE_CHART[atk][d] : m), 1);
@@ -1236,7 +1296,11 @@
     const bt = ap.memory?.bossTypes ?? {};
     const total = Object.values(bt).reduce((a, b) => a + b, 0);
     // gleichverteilt -> 1; ein Typ mit 15 % aller Boss-Auftritte -> ca. 1,85
-    return TYPE_NAMES.map((_, t) => (total >= 10 ? 0.5 + ((bt[t] ?? 0) / total) * 9 : 1));
+    const learned = TYPE_NAMES.map((_, t) => (total >= 10 ? 0.5 + ((bt[t] ?? 0) / total) * 9 : 1));
+    // Fester Vorwissen-Anteil: Der Rivale (Wellen 8, 25, 55, 95, 145, 195) hat immer einen Vogel (Flug,
+    // meist Normal/Flug) und einen Starter (Pflanze, Feuer oder Wasser) dabei.
+    for (const [t, f] of RIVAL_TYPE_PRIOR) learned[t] *= f;
+    return learned;
   }
 
   /**
