@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.0.0
+// @version  2.0.1
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.0.0";
+  const VERSION = "2.0.1";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -2507,9 +2507,16 @@
     const options = h.encounterOptions ?? [];
     const meets = h.optionsMeetsReqs ?? [];
     const type = safe(() => enc.encounterType, "?");
+    // Ausgegraut ist eine Option, wenn ihre Bedingung nicht erfuellt ist und ihr Modus DISABLED_OR_DEFAULT (1)
+    // oder DISABLED_OR_SPECIAL (3) ist (MysteryEncounterOptionMode: DEFAULT 0, DISABLED_OR_DEFAULT 1,
+    // DEFAULT_OR_SPECIAL 2, DISABLED_OR_SPECIAL 3). Bis 2.0.0 stand hier faelschlich 2 statt 1: Optionen wie
+    // "Geld geben" ohne genug Geld galten als waehlbar, der Klick tat nichts und das Spiel wurde neu geladen.
+    const meKey = `${safe(() => s.currentBattle.waveIndex, 0)}:${type}`;
+    if (ap.meRejected?.key !== meKey) ap.meRejected = { key: meKey, set: new Set() };
     const cands = options
       .map((o, i) => ({ o, i }))
-      .filter(({ o, i }) => meets[i] !== false || ![2, 3].includes(o.optionMode)); // DISABLED_OR_DEFAULT / DISABLED_OR_SPECIAL
+      .filter(({ o, i }) => !(meets[i] === false && [1, 3].includes(o.optionMode)))
+      .filter(({ i }) => !ap.meRejected.set.has(i));
     if (!cands.length) return false;
     let best = cands[cands.length - 1];
     let bestV = -Infinity;
@@ -2526,7 +2533,12 @@
     ap.meWantsStrong = false;
     log(`Mystery Encounter ${type}: Option ${best.i + 1}/${options.length}`);
     h.setCursor(best.i);
-    press(h, Button.ACTION);
+    if (!press(h, Button.ACTION)) {
+      // Das Spiel hat die Wahl abgelehnt (z. B. doch nicht verfuegbar): diese Option nicht noch einmal versuchen
+      ap.meRejected.set.add(best.i);
+      ensureRun().encounters.pop();
+      log(`Option ${best.i + 1} nicht waehlbar, nehme eine andere`, "warn");
+    }
     wait(800);
     return true;
   }
