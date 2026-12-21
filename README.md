@@ -70,11 +70,14 @@ Alles liegt in `%APPDATA%\PokeRogue Desktop\autopilot\` (Menue *Autopilot-Ordner
 | --- | --- |
 | `autopilot.js` | optional: eigene/neuere Version des Autopiloten |
 | `lerndaten.json` | das Gelernte (plus `lerndaten.bak.json` als vorige Fassung) |
+| `aktualisiert\autopilot.js` | automatisch heruntergeladene neueste Version |
 
 - **Neue Version einsetzen**: `autopilot.js` in den Ordner legen (oder *Eigene Autopilot-Datei einsetzen ...*), dann
-  *Autopilot-Datei neu laden*. Die eigene Datei wird benutzt, solange ihre `@version` (Kopfzeile) mindestens so neu
-  ist wie die mit der App gelieferte. *Mitgelieferte Version verwenden* schaltet zurueck.
-- Die mitgelieferte Version kommt mit jedem App-Update ([`autopilot/autopilot.js`](autopilot/autopilot.js)).
+  *Autopilot-Datei neu laden*. Geladen wird immer die Datei mit der hoechsten `@version` (Kopfzeile); bei
+  Gleichstand die eigene. *Mitgelieferte Version verwenden* schaltet zurueck.
+- **Automatisch aktuell**: Beim Start holt die App die neueste [`autopilot/autopilot.js`](autopilot/autopilot.js)
+  aus diesem Repo (Branch `main`, wenige hundert KB), auch ohne App-Update. Ist sie neuer, wird sie sofort
+  eingesetzt; ein laufender Autopilot laeuft weiter. Ohne Internet bleibt die vorhandene Version.
 - **Lerndaten** exportieren, importieren oder zuruecksetzen ueber das Menue *Autopilot*.
 - **Spielstaende** exportieren oder laden ueber das Menue *Spielstand* (siehe unten).
 
