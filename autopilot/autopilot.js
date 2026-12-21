@@ -507,6 +507,29 @@
     return offense / Math.max(1, foes.length) - threat * 0.8 + hp * 0.3;
   }
 
+  function trainingSwitch(s, me, foes, battle) {
+    if (battle.battleType !== BattleType.WILD || battle.double || foes.length !== 1 || battle.turn > 1) return null;
+    if (battle.waveIndex % 10 === 0 || ap.switchesThisWave > 0 || ap.trainWave === battle.waveIndex) return null;
+    const foe = foes[0];
+    if (safe(() => foe.isBoss(), false) || me !== carryOf(s)) return null;
+    if (safe(() => me.isTrapped([]), false)) return null;
+    const cands = benchCandidates(s)
+      .filter(({ p }) => p.level <= me.level - 4 && p.getHpRatio() >= 0.6 && p.level >= foe.level - 3)
+      .map(c => {
+        let off = 0;
+        for (const { move } of usableMoves(c.p)) off = Math.max(off, moveScore(c.p, move, foe, foes, null).score);
+        return { ...c, off, thr: threatTo(c.p, foe) };
+      })
+      // Der Gegner trifft beim Einwechseln einmal frei: nur, wenn das sicher ist und der Nachruecker ihn bald besiegt
+      .filter(c => c.thr < 0.3 && c.off >= 0.35)
+      .sort((a, b) => b.p.level - a.p.level);
+    if (!cands.length) return null;
+    ap.trainWave = battle.waveIndex;
+    const c = cands[0];
+    log(`Training: ${pname(c.p)} (L${c.p.level}) uebernimmt ${pname(foe)} L${foe.level}, ${pname(me)} (L${me.level}) pausiert`);
+    return { command: Command.POKEMON, cursor: c.i };
+  }
+
   function benchCandidates(s) {
     const party = s.getPlayerParty();
     return party
@@ -559,6 +582,15 @@
     if (ap.switchWave !== battle.waveIndex) {
       ap.switchWave = battle.waveIndex;
       ap.switchesThisWave = 0;
+    }
+    // 3a) Training: Liegt der Hauptträger weit vorn, darf ein Nachruecker leichte wilde Gegner
+    // uebernehmen und Erfahrung sammeln. Sonst steht der Rest des Teams beim Boss zu schwach da.
+    const train = trainingSwitch(s, me, foes, battle);
+    if (train) {
+      ap.switchesThisWave++;
+      ap.lastSwitchTurn = battle.turn;
+      ap.lastSwitchWave = battle.waveIndex;
+      return train;
     }
     const switchedRecently =
       ap.switchesThisWave >= 2 || ((ap.lastSwitchTurn ?? -9) >= battle.turn - 1 && ap.lastSwitchWave === battle.waveIndex);
