@@ -76,6 +76,19 @@ Zug-Speicher, lernen aber alle in **dasselbe Netz** (`netz.json`; die App mittel
 - Fortschritt in den Trainingsfenstern (Shinies, Eier, Freischaltungen) bleibt in den Kopien und zaehlt nicht fuer den
   eigenen Spielstand.
 
+### Bonbons ausgeben (ab 2.1)
+
+Vor jeder Starterwahl gibt der Autopilot die Bonbons aller Starter aus, genau wie das Spielmenue *Bonbons verwenden*:
+
+1. **Passiv** (zweite Faehigkeit) freischalten,
+2. **Startkosten** zweimal senken,
+3. danach nur noch **Eier derselben Art** kaufen, solange dieser Art noch Shiny-Formen fehlen (Shiny, bei Arten mit
+   Varianten auch Variante 2 und 3). Diese Eier sind haeufiger Shiny (1/12, steigt mit jedem Ei; nach 11 Shiny-Eiern
+   ist eine fehlende Variante garantiert) und schalten nebenbei Ei-Attacken und die versteckte Faehigkeit frei.
+
+Hoechstens 99 Eier gleichzeitig (Grenze des Spiels). Gibt es noch kein Ei im Spielstand, kauft er das erste ueber das
+Spielmenue selbst. *Status ...* zeigt, wie viel bisher gekauft wurde.
+
 ### Shinies sammeln
 
 - **Ei-Maschine**: Vor jedem neuen Run loest der Autopilot alle Ei-Gutscheine in der **Shiny-Maschine** ein
