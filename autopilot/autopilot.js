@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.0.2
+// @version  2.0.3
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.0.2";
+  const VERSION = "2.0.3";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -1124,8 +1124,20 @@
       press(h, Button.ACTION);
       return true;
     }
-    const scored = opts.map(o => ({ ...o, v: itemValue(s, o.opt), id: typeId(o.opt.type) })).sort((a, b) => b.v - a.v);
+    // Schon gewaehlte Belohnung, die wieder hier landet (Auswahl im Team-Menue abgebrochen, z. B.
+    // Erinnerungspilz ohne passendes Pokemon): nicht noch einmal nehmen, sonst Endlosschleife.
+    const tried = (st.tried ||= new Set());
+    const scored = opts
+      .map(o => ({ ...o, v: itemValue(s, o.opt), id: typeId(o.opt.type) }))
+      .filter(o => !tried.has(o.i))
+      .sort((a, b) => b.v - a.v);
     const best = scored[0];
+    if (!best || best.v < 0) {
+      log(`Keine brauchbare Belohnung (${opts.map(o => typeId(o.opt.type)).join(", ")}), ueberspringe`);
+      press(h, Button.CANCEL);
+      wait(400);
+      return true;
+    }
 
     // c) Neu wuerfeln, wenn alles schwach ist und genug Geld da ist
     const rerollCost = h.rerollCost ?? safe(() => phase.getRerollCost(s.lockModifierTiers), -1);
@@ -1147,15 +1159,16 @@
     if (needsTarget && !target) {
       // nichts sinnvoll anwendbar: zweitbeste Option oder ueberspringen
       const alt = scored.find(x => x !== best && x.v > 0 && (!isPokemonItem(x.opt.type) || bestTargetFor(s, x.opt.type)));
-      if (alt) return pickReward(h, alt, alt.opt.type, bestTargetFor(s, alt.opt.type));
+      if (alt) return pickReward(h, alt, alt.opt.type, bestTargetFor(s, alt.opt.type), st);
       log("Keine passende Belohnung, ueberspringe");
       press(h, Button.CANCEL);
       return true;
     }
-    return pickReward(h, best, type, target);
+    return pickReward(h, best, type, target, st);
   }
 
-  function pickReward(h, choice, type, target) {
+  function pickReward(h, choice, type, target, st) {
+    st?.tried?.add(choice.i);
     ap.pendingItem = { type, target };
     ensureRun().items.push(choice.id);
     log(`Belohnung: ${choice.id}${target ? ` -> ${pname(target.p)}` : ""} (Wert ${choice.v.toFixed(1)})`);
