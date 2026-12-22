@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.0.3
+// @version  2.1.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.0.3";
+  const VERSION = "2.1.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -1483,6 +1483,129 @@
     return team.map(c => makeStarter(s, c.id, h)).filter(Boolean);
   }
 
+  // ---------------------------------------------------------------------------
+  // Bonbons ausgeben (ab 2.1)
+  //
+  // Wie im Spielmenue "Bonbons verwenden": 1. versteckte Faehigkeit (Passiv) freischalten,
+  // 2. und 3. Startkosten zweimal senken, danach nur noch Eier derselben Art kaufen, solange
+  // dieser Art noch Shiny-Formen fehlen. Eier derselben Art sind oft Shiny (1/12, steigt mit
+  // jedem weiteren Ei; nach 11 Shiny-Eiern ist eine fehlende Variante garantiert) und schalten
+  // Ei-Attacken und die versteckte Faehigkeit frei.
+  // Kosten aus pokerogue/src/data/balance/starters.ts (allStarterCandyCosts), Index = Startkosten - 1.
+  // ---------------------------------------------------------------------------
+  const CANDY_COSTS = [
+    { passive: 40, reduce: [25, 60], egg: 20 },
+    { passive: 40, reduce: [25, 60], egg: 20 },
+    { passive: 35, reduce: [20, 50], egg: 15 },
+    { passive: 30, reduce: [15, 40], egg: 12 },
+    { passive: 25, reduce: [12, 35], egg: 10 },
+    { passive: 20, reduce: [10, 30], egg: 8 },
+    { passive: 15, reduce: [8, 20], egg: 7 },
+    { passive: 10, reduce: [5, 15], egg: 5 },
+    { passive: 10, reduce: [3, 10], egg: 3 },
+    { passive: 10, reduce: [3, 10], egg: 3 },
+  ];
+  const PASSIVE_UNLOCKED = 1;
+  const PASSIVE_ENABLED = 2;
+  const EGG_SOURCE_SAME_SPECIES = 3; // EggSourceType.SAME_SPECIES_EGG
+  const MAX_EGGS_TOTAL = 99;
+
+  /** Fehlen dieser Art noch Shiny-Formen? (Shiny, Variante 2 und 3, falls es Varianten gibt) */
+  function missingShinyForms(gd, id, species) {
+    const caught = safe(() => BigInt(gd.dexData[id].caughtAttr ?? 0), 0n);
+    if (!(caught & 2n) || !(caught & 16n)) return true;
+    const variants = safe(() => species?.hasVariants(), false);
+    return variants && (!(caught & 32n) || !(caught & 64n));
+  }
+
+  function spendCandies(s, h) {
+    const gd = s.gameData;
+    const species = new Map();
+    for (const c of safe(() => h.starterContainers, []) ?? []) if (c?.species) species.set(c.species.speciesId, c.species);
+    if (gd.eggs?.length) ap.EggClass = gd.eggs[0].constructor;
+    const stats = (ap.memory.candy ||= { passives: 0, reductions: 0, eggs: 0 });
+    const bought = { passives: [], reductions: [], eggs: [] };
+    const ids = Object.keys(gd.starterData)
+      .map(Number)
+      .filter(id => (gd.starterData[id]?.candyCount ?? 0) > 0 && safe(() => gd.dexData[id].caughtAttr, 0n));
+    // 1) Freischalten: Passiv, dann zweimal Kosten senken
+    for (const id of ids) {
+      const sd = gd.starterData[id];
+      const base = Math.round(safe(() => gd.getSpeciesStarterValue(id, 0), 0));
+      const costs = CANDY_COSTS[clamp(base, 1, 10) - 1];
+      if (!base || !costs) continue;
+      for (let guard = 0; guard < 3; guard++) {
+        if (!(sd.passiveAttr & PASSIVE_UNLOCKED)) {
+          if (sd.candyCount < costs.passive) break;
+          sd.candyCount -= costs.passive;
+          sd.passiveAttr |= PASSIVE_UNLOCKED | PASSIVE_ENABLED;
+          bought.passives.push(id);
+        } else if ((sd.valueReduction ?? 0) < 2) {
+          const c = costs.reduce[sd.valueReduction ?? 0];
+          if (sd.candyCount < c) break;
+          sd.candyCount -= c;
+          sd.valueReduction = (sd.valueReduction ?? 0) + 1;
+          bought.reductions.push(id);
+        } else break;
+      }
+    }
+    // 2) Alles freigeschaltet: Eier derselben Art, solange Shiny-Formen fehlen
+    const EggClass = ap.EggClass;
+    if (EggClass) {
+      const eggCands = ids
+        .filter(id => {
+          const sd = gd.starterData[id];
+          return sd.passiveAttr & PASSIVE_UNLOCKED && (sd.valueReduction ?? 0) >= 2 && missingShinyForms(gd, id, species.get(id));
+        })
+        .sort((a, b) => gd.starterData[b].candyCount - gd.starterData[a].candyCount);
+      // Reihum je ein Ei, damit nicht eine Art alle Plaetze belegt
+      let progress = true;
+      while (progress && gd.eggs.length < MAX_EGGS_TOTAL) {
+        progress = false;
+        for (const id of eggCands) {
+          if (gd.eggs.length >= MAX_EGGS_TOTAL) break;
+          const sd = gd.starterData[id];
+          const base = Math.round(safe(() => gd.getSpeciesStarterValue(id, 0), 0));
+          const cost = CANDY_COSTS[clamp(base, 1, 10) - 1]?.egg;
+          if (!cost || sd.candyCount < cost) continue;
+          let egg = null;
+          try {
+            egg = new EggClass({ species: id, sourceType: EGG_SOURCE_SAME_SPECIES });
+          } catch (e) {
+            log(`Bonbon-Ei fuer ${id} nicht moeglich: ${e.message}`, "warn");
+          }
+          if (!egg) continue;
+          sd.candyCount -= cost;
+          if (!gd.eggs.includes(egg)) egg.addEggToGameData();
+          bought.eggs.push(id);
+          progress = true;
+        }
+      }
+    } else if (!ap.candyFlowFailed && gd.eggs.length < MAX_EGGS_TOTAL) {
+      // Noch kein Ei im Spielstand: das erste Ei ueber das Spielmenue kaufen
+      // (Pokemon-Menue -> Bonbons verwenden -> Ei). Danach gehen weitere Eier direkt.
+      const id = ids.find(i => {
+        const sd = gd.starterData[i];
+        const base = Math.round(safe(() => gd.getSpeciesStarterValue(i, 0), 0));
+        const cost = CANDY_COSTS[clamp(base, 1, 10) - 1]?.egg ?? Infinity;
+        return sd.passiveAttr & PASSIVE_UNLOCKED && (sd.valueReduction ?? 0) >= 2 && sd.candyCount >= cost && missingShinyForms(gd, i, species.get(i));
+      });
+      if (id !== undefined && typeof h.openPokemonMenu === "function") ap.candyFlow = { id, step: 0, eggsBefore: gd.eggs.length };
+    }
+    const n = bought.passives.length + bought.reductions.length + bought.eggs.length;
+    if (!n) return;
+    stats.passives += bought.passives.length;
+    stats.reductions += bought.reductions.length;
+    stats.eggs += bought.eggs.length;
+    ap.memoryDirty = true;
+    safe(() => gd.saveSystem());
+    const nm = id => safe(() => species.get(id).getName(), String(id));
+    const list = a => [...new Set(a)].map(nm).join(", ");
+    log(
+      `Bonbons: ${bought.passives.length} Passiv (${list(bought.passives)}), ${bought.reductions.length} Kostensenkung (${list(bought.reductions)}), ${bought.eggs.length} Eier (${list(bought.eggs)})`,
+    );
+  }
+
   function makeStarter(s, id, h) {
     const gd = s.gameData;
     const dex = gd.dexData[id];
@@ -2317,10 +2440,58 @@
     return true;
   }
 
+  /** Erstes Bonbon-Ei: Pokemon-Menue (Schritt 1) und Bonbon-Menue (Schritt 2) der Starterauswahl. */
+  function handleCandyMenu(s, h) {
+    const flow = ap.candyFlow;
+    const opts = h.options ?? [];
+    const fail = why => {
+      log(`Bonbon-Ei ueber das Menue nicht moeglich (${why})`, "warn");
+      ap.candyFlow = null;
+      ap.candyFlowFailed = true;
+      const cancel = opts.at(-1);
+      if (cancel?.handler) cancel.handler();
+      else press(h, Button.CANCEL);
+      wait(600);
+      return true;
+    };
+    if (Date.now() - flow.at > 20000) return fail("Zeitlimit");
+    if (flow.step === 1) {
+      // Vorletzte Option im Pokemon-Menue ist "Bonbons verwenden", die letzte "Abbrechen"
+      const useCandies = opts.at(-2);
+      if (opts.length < 3 || !useCandies?.handler) return fail("Menue unerwartet");
+      flow.step = 2;
+      useCandies.handler();
+      wait(600);
+      return true;
+    }
+    if (flow.step === 2) {
+      // Bonbon-Menue: ... "xN Ei kaufen", "Abbrechen". Alle Kaufoptionen beginnen mit "×".
+      const egg = opts.at(-2);
+      if (!egg?.handler || !String(egg.label ?? "").startsWith("×")) return fail("Bonbon-Menue unerwartet");
+      const gd = s.gameData;
+      const ok = egg.handler();
+      ap.candyFlow = null;
+      if (ok && gd.eggs.length > flow.eggsBefore) {
+        ap.EggClass = gd.eggs.at(-1).constructor;
+        ap.memory.candy.eggs++;
+        ap.memoryDirty = true;
+        log(`Bonbons: erstes Ei ueber das Menue gekauft (${flow.id}), weitere folgen direkt`);
+        ap.candyRetry = true;
+      } else {
+        ap.candyFlowFailed = true;
+        log("Bonbon-Ei: Kauf ueber das Menue hat nicht geklappt", "warn");
+      }
+      wait(600);
+      return true;
+    }
+    return fail("unbekannter Schritt");
+  }
+
   function handleOptionSelect(s, phase, h) {
     if (h.blockInput || Date.now() - ap.lastChange < ms(500)) return false;
     const opts = h.options ?? [];
     if (!opts.length) return false;
+    if (ap.candyFlow && ap.candyFlow.step >= 1) return handleCandyMenu(s, h);
     const name = phase?.phaseName;
     let idx = 0;
     if (name === "TitlePhase") idx = 0; // Classic
@@ -2501,6 +2672,21 @@
     if (Date.now() - ap.lastChange < ms(2000)) return false;
     const cb = h.starterSelectCallback;
     if (!cb) return false;
+    if (!ap.candyHandled?.has(h) || ap.candyPhase !== phase || ap.candyRetry) {
+      (ap.candyHandled ||= new WeakSet()).add(h);
+      ap.candyPhase = phase;
+      ap.candyRetry = false;
+      safe(() => spendCandies(s, h));
+    }
+    if (ap.candyFlow?.step === 0) {
+      // Erstes Bonbon-Ei ueber das Menue des Spiels (siehe spendCandies)
+      ap.candyFlow.step = 1;
+      ap.candyFlow.at = Date.now();
+      safe(() => h.setStarter(ap.candyFlow.id, false));
+      safe(() => h.openPokemonMenu());
+      wait(600);
+      return true;
+    }
     const team = buildStarterTeam(s, h);
     if (!team.length) {
       log("Keine Starter gefunden", "error");
@@ -2796,6 +2982,13 @@
     log(`Netz ${on ? "an" : "aus (nur Regel-Bot)"}`);
   };
   ap.saveNet = () => saveNet({ withBuffer: true });
+  /** Bonbons sofort ausgeben (sonst automatisch vor jeder Starterwahl). */
+  ap.spendCandies = () => {
+    const s = scene();
+    const h = safe(() => s.ui.handlers.find(x => handlerName(x) === "StarterSelectUiHandler"), null) ?? {};
+    spendCandies(s, h);
+    return ap.memory?.candy ?? null;
+  };
   ap.statusLine = statusLine;
   ap.destroyOverlay = destroyOverlay;
   ap.saveMemory = saveMemory;
@@ -2815,6 +3008,7 @@
       ? { mode: ap.net.mode, samples: ap.net.samples, agree: Math.round(ap.net.agree * 100), buffer: ap.buffer?.length ?? 0, loss: ap.net.lastLoss ?? null, ruleWaves: ap.net.ruleWaves.slice(-30), netWaves: ap.net.netWaves.slice(-30) }
       : null,
     training: ap.training?.id ?? null,
+    candy: ap.memory?.candy ?? null,
     log: ap.log.slice(-20),
   });
 
