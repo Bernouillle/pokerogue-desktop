@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.1.0
+// @version  2.1.1
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.1.0";
+  const VERSION = "2.1.1";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -2499,11 +2499,20 @@
     else if (name === "AttemptCapturePhase") idx = opts.length - 1; // Team voll: nicht behalten
     // Team voll nach einem Mystery Encounter (Zusammenfassung / Pokedex / Ja / Nein): nicht behalten.
     // Sonst landet der Bot in einer Schleife aus Zusammenfassung -> Team voll -> Zusammenfassung.
-    else if (/MysteryEncounter/.test(name ?? "") && opts.length === 4 && s.getPlayerParty().length >= 6) idx = 3;
+    // Nicht verwechseln mit der Item-Auswahl eines Ereignisses (z. B. GTS "Tausche ein Item": 3 Items + Abbrechen),
+    // dort waere die 4. Option "Abbrechen" und der Bot landete in einer Schleife (2.1.0, Welle 22).
+    else if (/MysteryEncounter/.test(name ?? "") && opts.length === 4 && s.getPlayerParty().length >= 6 && !isItemChoice(s, opts)) idx = 3;
     else idx = Math.max(0, opts.findIndex(o => o.selectable !== false));
     selectOption(h, idx);
     wait(400);
     return true;
+  }
+
+  /** Ereignis-Untermenue mit Items des Teams (Labels = Item-Namen), letzte Option ist "Abbrechen". */
+  function isItemChoice(s, opts) {
+    const names = new Set();
+    for (const p of s.getPlayerParty()) for (const m of safe(() => p.getHeldItems(), [])) names.add(safe(() => m.type.name, ""));
+    return opts.slice(0, -1).some(o => names.has(String(o.label ?? "")));
   }
 
   function chooseBiome(opts) {
@@ -2738,7 +2747,15 @@
     // DEFAULT_OR_SPECIAL 2, DISABLED_OR_SPECIAL 3). Bis 2.0.0 stand hier faelschlich 2 statt 1: Optionen wie
     // "Geld geben" ohne genug Geld galten als waehlbar, der Klick tat nichts und das Spiel wurde neu geladen.
     const meKey = `${safe(() => s.currentBattle.waveIndex, 0)}:${type}`;
-    if (ap.meRejected?.key !== meKey) ap.meRejected = { key: meKey, set: new Set() };
+    if (ap.meRejected?.key !== meKey) ap.meRejected = { key: meKey, set: new Set(), tries: {} };
+    // Kommt das Ereignis-Menue mit derselben Option immer wieder (z. B. Untermenue abgebrochen),
+    // gilt die Option nach zwei Versuchen als gescheitert und eine andere wird gewaehlt.
+    for (const [i, n] of Object.entries(ap.meRejected.tries)) {
+      if (n >= 2 && !ap.meRejected.set.has(Number(i))) {
+        ap.meRejected.set.add(Number(i));
+        log(`Ereignis ${type}: Option ${Number(i) + 1} klappt nicht (${n} Versuche), nehme eine andere`, "warn");
+      }
+    }
     const cands = options
       .map((o, i) => ({ o, i }))
       .filter(({ o, i }) => !(meets[i] === false && [1, 3].includes(o.optionMode)))
@@ -2755,7 +2772,8 @@
         best = c;
       }
     }
-    ensureRun().encounters.push(`${type}:${best.i}@${safe(() => s.currentBattle.waveIndex, 0)}`);
+    const tries = (ap.meRejected.tries[best.i] = (ap.meRejected.tries[best.i] ?? 0) + 1);
+    if (tries === 1) ensureRun().encounters.push(`${type}:${best.i}@${safe(() => s.currentBattle.waveIndex, 0)}`);
     ap.meWantsStrong = false;
     log(`Mystery Encounter ${type}: Option ${best.i + 1}/${options.length}`);
     h.setCursor(best.i);
