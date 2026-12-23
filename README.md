@@ -95,6 +95,10 @@ Spielmenue selbst. *Status ...* zeigt, wie viel bisher gekauft wurde.
   (Gold, Premium, Plus, dann normale; hoechstens 99 Eier). Die Eier schluepfen waehrend der Runs.
 - **Shinies fangen**: Ein wildes Shiny (oder eine neue Shiny-Variante), das noch fehlt, wird mit dem besten Ball
   gefangen, auch bei vollem Team (es landet trotzdem im Pokedex).
+- **Neue Arten fangen** (ab 2.3): Ein wildes Pokemon einer Art, die noch nie gefangen wurde, wird ebenfalls
+  gefangen, auch bei vollem Team (dann nicht behalten, es landet trotzdem im Pokedex und in der Starterauswahl).
+  Feste Regel: nur vor Welle 185, nicht bei Bossen, ohne Meisterball, hoechstens 3 Baelle je Welle und nur, solange
+  das eigene Pokemon mindestens halbe KP hat und der naechste gegnerische Treffer hoechstens 60 % davon kostet.
 - **Shiny-Starter**: Besessene Shinies werden als Starter eingesetzt (hoechste Variante). Shinies im Team erhoehen
   das Glueck und damit die Chance auf bessere Items.
 
