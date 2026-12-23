@@ -103,7 +103,10 @@ Spielmenue selbst. *Status ...* zeigt, wie viel bisher gekauft wurde.
 Nach jedem Run wird ausgewertet, was funktioniert hat, und in `lerndaten.json` gespeichert:
 
 - **Starter**: welche Starter in langen Runs dabei waren (bevorzugt diese, probiert aber auch Neues).
-- **Belohnungen**: welche Items mit langen Runs zusammenhaengen.
+- **Belohnungen** (ab 2.2): wie viel weiter ein Run nach der Wahl eines Items kam als die letzten Runs, die dieselbe
+  Welle erreicht hatten. Das verschiebt die festen Item-Regeln hoechstens um 10 Punkte. Bis 2.1 zaehlte die Endwelle
+  des Runs; das liess Items der ersten Wellen (Traenke, Baelle, Beeren, EP-Teiler) schlecht aussehen, und der
+  Autopilot liess die meisten Belohnungen liegen. Diese alten Item-Zaehler verwirft 2.2 beim ersten Laden.
 - **Mystery Encounter** und **Biome**: welche Wahl sich bewaehrt hat.
 - **Hauptträger** und **Boss-Typen**: welche Anfuehrer weit kamen und welche Typen Bosse und Trainer oft haben
   (haeufige Boss-Typen zaehlen bei der Teamwahl staerker).
