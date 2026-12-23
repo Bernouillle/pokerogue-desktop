@@ -66,6 +66,20 @@ Die Gegner-KI von PokeRogue folgt festen Regeln. Der Autopilot rechnet sie mit d
   unsere Attacken kaum wirken, und nur zu einem deutlich besseren Pokemon. Nach einem K.O. bei Trainern bietet diese
   Spielversion keinen freien Wechsel an; der Trainer schickt das Pokemon mit der besten Wertung gegen unser aktives.
 
+### Rivalenkampf gegen Rayquaza (ab 2.5)
+
+In Welle 145 und 195 hat die Rivalin als letztes Pokemon immer Rayquaza (Boss, Drache/Flug, 4-fach schwach gegen Eis,
+2-fach gegen Gestein, Fee und Drache). Der Autopilot:
+
+- schickt gegen Rayquaza das Pokemon mit dem meisten Schaden, das den ersten Treffer uebersteht, und nimmt den
+  Haupttraeger heraus, wenn er gefaehrdet ist (hoechstens 2 solche Wechsel je Kampf, auch bei Rayquazas Einwechseln);
+- wertet ab Welle 125 Eis- (x1,6), Gestein- und Feen-Attacken (x1,35) fuer andere Teammitglieder als den Haupttraeger
+  hoeher, beim Lernen und bei TMs;
+- nutzt gegen Trainer und Bosse keine Attacken, die 2-3 Runden festlegen (Wutanfall, Fuchtler, Blaettertanz), solange
+  eine andere brauchbar trifft;
+- laesst einen Notwechsel vor sicherem K.O. (Gefahr ab 1) nicht mehr vom Netz ueberstimmen (gilt in allen Kaempfen);
+- protokolliert jeden Rivalenkampf mit beiden Teams ("Rivalenkampf W145: ...").
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet

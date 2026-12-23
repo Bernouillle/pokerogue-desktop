@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.4.0
+// @version  2.5.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.4.0";
+  const VERSION = "2.5.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -745,6 +745,71 @@
     return { command: Command.FIGHT, cursor: best.index, target: foe.getBattlerIndex(), why: `${moveName(best.move)} gegen Einwechsler ${pname(incoming)}`, fixed: true };
   }
 
+  // ---------------------------------------------------------------- Rivalenkampf (ab 2.5)
+  // In Welle 145 und 195 hat die Rivalin als letztes Pokemon immer Rayquaza (Boss, Drache/Flug).
+  // Es ist anfaellig fuer Eis (x4), Gestein, Fee und Drache (x2) und trifft Drachen selbst doppelt.
+  const RAYQUAZA = 384;
+  const RIVAL_FINAL_WAVES = [145, 195];
+
+  function isRivalRayquaza(s, foe) {
+    const battle = s.currentBattle;
+    return (
+      !!foe &&
+      battle.battleType === BattleType.TRAINER &&
+      RIVAL_FINAL_WAVES.includes(battle.waveIndex) &&
+      safe(() => foe.species.speciesId, 0) === RAYQUAZA
+    );
+  }
+
+  /** Wie gut kann p gegen foe kaempfen? Beste Attacke; wer den ersten Treffer nicht uebersteht, zaehlt wenig. */
+  function counterScore(p, foe) {
+    let off = 0;
+    for (const { move } of usableMoves(p)) off = Math.max(off, safe(() => moveScore(p, move, foe, [foe], null).score, 0));
+    const danger = worstThreatTo(p, foe);
+    return { off, danger, v: danger >= 1 ? off * 0.3 : off };
+  }
+
+  /**
+   * Gegen Rayquaza das Pokemon schicken, das am meisten Schaden macht und den ersten Treffer uebersteht.
+   * Gilt auch, wenn Rayquaza gerade eingewechselt wird. Hoechstens 2 solche Wechsel je Kampf.
+   */
+  function rivalPlan(s, me, foe, incoming) {
+    if (!isRivalRayquaza(s, foe)) return null;
+    const battle = s.currentBattle;
+    if (ap.rivalSwitchWave !== battle.waveIndex) {
+      ap.rivalSwitchWave = battle.waveIndex;
+      ap.rivalSwitches = 0;
+    }
+    if (ap.rivalSwitches >= 2 || safe(() => me.isTrapped([]), false)) return null;
+    const mine = counterScore(me, foe);
+    const cand = benchCandidates(s)
+      .filter(c => c.p.getHpRatio() >= 0.4)
+      .map(c => ({ ...c, cs: counterScore(c.p, foe) }))
+      .sort((a, b) => b.cs.v - a.cs.v)[0];
+    if (!cand) return null;
+    const better = cand.cs.v > mine.v * 1.3 + 0.05;
+    const meInDanger = mine.danger >= 0.6 || me === carryOf(s);
+    if (!better || !meInDanger) return null;
+    ap.rivalSwitches++;
+    ap.lastSwitchTurn = battle.turn;
+    ap.lastSwitchWave = battle.waveIndex;
+    log(
+      `Rivalenplan: ${pname(me)} -> ${pname(cand.p)} gegen ${incoming ? "einwechselndes " : ""}Rayquaza ` +
+        `(Schaden ${mine.off.toFixed(2)} -> ${cand.cs.off.toFixed(2)}, Gefahr ${mine.danger.toFixed(2)} -> ${cand.cs.danger.toFixed(2)})`,
+    );
+    return { command: Command.POKEMON, cursor: cand.i, fixed: true };
+  }
+
+  /** Einmal je Rivalenkampf das gegnerische Team protokollieren (zum Auswerten). */
+  function noteRivalFight(s, battle) {
+    if (!RIVAL_FINAL_WAVES.includes(battle.waveIndex) || battle.battleType !== BattleType.TRAINER) return;
+    if (ap.rivalLogWave === battle.waveIndex) return;
+    ap.rivalLogWave = battle.waveIndex;
+    const foes = s.getEnemyParty().map(p => `${pname(p)} L${p.level}`).join(", ");
+    const mine = s.getPlayerParty().map(p => `${pname(p)} L${p.level}`).join(", ");
+    log(`Rivalenkampf W${battle.waveIndex}: Gegner ${foes}; Team ${mine}`);
+  }
+
   function benchCandidates(s) {
     const party = s.getPlayerParty();
     return party
@@ -777,8 +842,15 @@
     ap.turnState.set(tkey, tstate);
     if (ap.turnState.size > 50) ap.turnState.delete(ap.turnState.keys().next().value);
 
-    const moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
+    let moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
+    // Ab 2.5: Gegen Trainer und Bosse keine Attacken, die 2-3 Runden festlegen (Wutanfall, Fuchtler,
+    // Blaettertanz), solange eine andere Attacke brauchbar trifft. Sonst kann der Bot nicht mehr wechseln.
+    if (battle.battleType === BattleType.TRAINER || foes.some(f => safe(() => f.isBoss(), false))) {
+      const free = moves.filter(m => !hasAttr(m.move, "FrenzyAttr"));
+      if (free.length < moves.length && free.some(m => foes.some(t => safe(() => moveScore(me, m.move, t, foes, ally).score, 0) >= 0.15))) moves = free;
+    }
     ap.lastCmdCtx = { me, foes, ally, moves, battle };
+    safe(() => noteRivalFight(s, battle), null);
 
     // 0) Wechselt der Trainer gleich (ab 2.4)? Dann gegen den Einwechsler spielen.
     if (foes.length === 1 && battle.battleType === BattleType.TRAINER && !battle.double) {
@@ -787,6 +859,8 @@
         ap.switchesThisWave = 0;
       }
       const incoming = safe(() => predictEnemySwitch(s, foes[0]), null);
+      const rq = safe(() => rivalPlan(s, me, incoming ?? foes[0], incoming), null);
+      if (rq) return rq;
       if (incoming) {
         const cmd = safe(() => vsIncoming(s, me, foes[0], incoming, moves, ally), null);
         if (cmd) return cmd;
@@ -849,7 +923,8 @@
         ap.switchesThisWave++;
         ap.lastSwitchWave = battle.waveIndex;
         log(`Wechsel: ${pname(me)} -> ${pname(cand.p)} (Gefahr ${danger.toFixed(2)}, Vorteil ${(cand.m - myMatch).toFixed(2)})`);
-        return { command: Command.POKEMON, cursor: cand.i };
+        // Ab 2.5: Droht ein sicherer K.O., gilt der Wechsel (das Netz darf ihn nicht ueberstimmen)
+        return { command: Command.POKEMON, cursor: cand.i, emergency: danger >= 1 };
       }
     }
 
@@ -1484,12 +1559,25 @@
 
   function slotValue(p, move, all) {
     let v = movePower(p, move);
+    // Ab 2.5: Vor den Rivalenkaempfen gegen Rayquaza (Welle 145/195) Eis-, Gestein- und Feen-Attacken
+    // fuer andere Teammitglieder als den Haupttraeger hoeher werten.
+    v *= antiRayquazaFactor(p, move);
     // Typabdeckung: gleiche Typen mehrfach sind weniger wert
     if (move.category !== MoveCategory.STATUS) {
       const sameType = all.filter(m => m !== move && m.category !== MoveCategory.STATUS && m.type === move.type);
       if (sameType.some(m => movePower(p, m) >= movePower(p, move))) v *= 0.5;
     }
     return v;
+  }
+
+  function antiRayquazaFactor(p, move) {
+    if (!move || move.category === MoveCategory.STATUS) return 1;
+    const wave = safe(() => scene().currentBattle.waveIndex, 0);
+    if (wave < 125 || wave >= 195) return 1;
+    if (safe(() => p === carryOf(scene()), false)) return 1;
+    if (move.type === T.Eis) return 1.6;
+    if (move.type === T.Gestein || move.type === T.Fee) return 1.35;
+    return 1;
   }
 
   function worstMoveIndex(p, newMove) {
@@ -2235,6 +2323,7 @@
     const net = ap.net;
     if (!net || ap.netOff) return ruleCmd;
     if (ruleCmd.command === Command.BALL || ruleCmd.fixed) return ruleCmd; // Fangen und Training bleiben Regeln
+    if (ruleCmd.emergency) return ruleCmd; // Notwechsel vor sicherem K.O. (ab 2.5)
     const { me, foes, ally, moves, battle } = ctx;
     if (!foes.length || !moves.length) return ruleCmd;
     // Notbremse: dauert ein Kampf ungewoehnlich lange, spielt der Regel-Bot ihn zu Ende
@@ -2920,8 +3009,15 @@
       // Matchup plus Vorrang fuer den Hauptträger; deutlich unterlevelte Pokemon nur im Notfall
       const top = Math.max(...party.filter(p => !p.isFainted()).map(p => p.level), 1);
       const cr = carryOf(s);
+      const rq = foes.length === 1 && safe(() => isRivalRayquaza(s, foes[0]), false);
       const bench = benchCandidates(s)
-        .map(c => ({ ...c, m: matchup(c.p, foes) + (c.p === cr ? 0.4 : 0) - Math.max(0, top - c.p.level - 4) * 0.1 }))
+        .map(c => ({
+          ...c,
+          // Gegen Rayquaza (ab 2.5): wer am meisten Schaden macht und den ersten Treffer uebersteht
+          m: rq
+            ? safe(() => counterScore(c.p, foes[0]).v, 0)
+            : matchup(c.p, foes) + (c.p === cr ? 0.4 : 0) - Math.max(0, top - c.p.level - 4) * 0.1,
+        }))
         .sort((a, b) => b.m - a.m);
       ap.worstCaseThreat = false;
       if (!bench.length) return call(6, PartyOption.CANCEL);
