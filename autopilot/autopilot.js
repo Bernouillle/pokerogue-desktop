@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.1.1
+// @version  2.2.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.1.1";
+  const VERSION = "2.2.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -189,7 +189,8 @@
       bestParams: { ...DEFAULT_PARAMS },
       bestParamsScore: 0,
       starters: {}, // speciesId -> { n, sum }
-      items: {}, // modifierId -> { n, sum }
+      // modifierId -> { n, sum }: um wie viele Wellen der Run nach der Wahl weiter kam als vergleichbare Runs (ab 2.2)
+      itemGain: {},
       encounters: {}, // "encounterType:option" -> { n, sum }
       biomes: {}, // name -> { n, sum }
       dangers: {}, // gegnerische speciesId -> Anzahl K.O. / Run-Ende
@@ -213,6 +214,9 @@
     }
     const base = freshMemory();
     ap.memory = mem && mem.format === MEMORY_FORMAT ? { ...base, ...mem, params: { ...DEFAULT_PARAMS, ...mem.params } } : base;
+    // Bis 2.1 wurden Belohnungen nach der Endwelle des Runs bewertet. Diese Zaehler waren verzerrt (Items der ersten
+    // Wellen galten als schlecht, der Autopilot liess dadurch die meisten Belohnungen liegen) und werden verworfen.
+    delete ap.memory.items;
     log(`Lerndaten geladen: ${ap.memory.runs.length} Runs, beste Welle ${ap.memory.bestWave}`);
     if (!ap.net) await loadNet();
   }
@@ -283,6 +287,51 @@
     e.sum += wave;
   }
 
+  /** Wie viele Wellen kamen die letzten Runs, die fromWave erreicht hatten, im Schnitt noch weiter? */
+  function expectedRemaining(fromWave, runs) {
+    let n = 0;
+    let sum = 0;
+    for (const r of runs) {
+      if (r.wave < fromWave) continue;
+      n++;
+      sum += r.wave - fromWave;
+    }
+    return n >= 5 ? sum / n : null;
+  }
+
+  /**
+   * Belohnungen bewerten (ab 2.2): nicht nach der Endwelle des Runs, sondern danach, wie weit der Run nach der Wahl
+   * noch kam, verglichen mit den letzten 100 Runs, die dieselbe Welle erreicht hatten. So zaehlen fruehe Niederlagen
+   * nicht gegen Items, die es nur in den ersten Wellen gibt, und spaete Items bekommen keinen Bonus, nur weil der Run
+   * bis dahin ohnehin schon weit war.
+   */
+  function creditItems(items, wave) {
+    const runs = ap.memory.runs.slice(-101, -1); // ohne den gerade beendeten Run
+    const first = new Map();
+    for (const e of items ?? []) {
+      const [id, at] = String(e).split("@");
+      const w = Number(at);
+      // Eintraege ohne Welle (Run aus einer Version vor 2.2 fortgesetzt) zaehlen nicht
+      if (!at || !Number.isFinite(w) || first.has(id)) continue;
+      first.set(id, w);
+    }
+    for (const [id, at] of first) {
+      const exp = expectedRemaining(at, runs);
+      if (exp !== null) credit("itemGain", id, clamp(wave - at - exp, -60, 60));
+    }
+  }
+
+  /**
+   * Gelernter Zuschlag fuer eine Belohnung. Er verschiebt die festen Regelwerte (0 bis 38) hoechstens um +-10,
+   * damit die Regeln entscheiden und die Erfahrung nur bei aehnlich guten Items den Ausschlag gibt.
+   */
+  function itemLearnedBonus(id) {
+    const e = ap.memory?.itemGain?.[id];
+    if (!e || !e.n) return 0;
+    const mean = e.sum / (e.n + 5); // wenige Beobachtungen zaehlen kaum
+    return clamp(mean * 0.25 * P().itemLearnWeight, -10, 10);
+  }
+
   function finishRun(won) {
     const s = scene();
     const run = ensureRun();
@@ -308,7 +357,7 @@
     if (run.lead) credit("leads", run.lead, wave);
     const lastCarry = safe(() => carryOf(s), null);
     if (lastCarry) credit("carries", spKey(lastCarry), wave);
-    for (const id of new Set(run.items)) credit("items", id, wave);
+    creditItems(run.items, wave);
     for (const e of run.encounters) {
       // Endete der Run kurz nach dem Encounter, war die Wahl vermutlich schuld: stark abwerten.
       const [key, at] = String(e).split("@");
@@ -1036,7 +1085,7 @@
     const nextWave = safe(() => s.currentBattle.waveIndex, 0) + 1;
     // Vor Rivalen-, Arena-, Team- und Bosskaempfen soll das Team voll geheilt hineingehen
     if (isBigFight(nextWave) && /POTION|FULL_RESTORE|REVIVE|HpRestore|Revive/.test(id)) v *= RIVAL_WAVES.includes(nextWave) ? 1.6 : 1.3;
-    if (!shop) v += learnedBonus("items", id) * P().itemLearnWeight;
+    if (!shop) v += itemLearnedBonus(id);
     return v;
   }
 
@@ -1170,7 +1219,7 @@
   function pickReward(h, choice, type, target, st) {
     st?.tried?.add(choice.i);
     ap.pendingItem = { type, target };
-    ensureRun().items.push(choice.id);
+    ensureRun().items.push(`${choice.id}@${safe(() => scene().currentBattle.waveIndex, 0)}`);
     log(`Belohnung: ${choice.id}${target ? ` -> ${pname(target.p)}` : ""} (Wert ${choice.v.toFixed(1)})`);
     h.setRowCursor(1);
     h.setCursor(choice.i);
