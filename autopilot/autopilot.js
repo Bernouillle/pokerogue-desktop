@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.5.0
+// @version  2.6.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.5.0";
+  const VERSION = "2.6.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -290,6 +290,50 @@
     e.sum += wave;
   }
 
+  // ---------------------------------------------------------------- Neues ausprobieren (ab 2.6)
+  // Versteckte Faehigkeit und Ei-Attacken der Starter werden ausprobiert und bewertet: Jede Neuerung
+  // laeuft mindestens TRIAL_MIN Runs, bevor sie verworfen werden kann. Danach entscheiden die Lerndaten
+  // (Wellen ueber/unter dem Median der letzten 30 Runs, mit / ohne), und beide Seiten werden weiter
+  // gelegentlich gespielt, damit die Bewertung aktuell bleibt.
+  const TRIAL_MIN = 8;
+  const TRIAL_EXPLORE = 0.15;
+
+  function trialEntry(key) {
+    const t = (ap.memory.trials ||= {});
+    return (t[key] ||= { on: { n: 0, sum: 0 }, off: { n: 0, sum: 0 } });
+  }
+
+  /** Mittelwert mit Vorsicht: wenige Runs ziehen Richtung 0 (= durchschnittlicher Run). */
+  function trialMean(e) {
+    return e.sum / (e.n + 3);
+  }
+
+  /** Soll die Neuerung in diesem Run an sein? Gibt auch den Grund fuers Protokoll zurueck. */
+  function trialDecide(key) {
+    const e = trialEntry(key);
+    if (e.on.n < TRIAL_MIN) return { on: true, why: `Versuch ${e.on.n + 1}/${TRIAL_MIN}` };
+    const on = trialMean(e.on);
+    const off = trialMean(e.off);
+    const better = on >= off - 3;
+    const r = rnd();
+    if (better) return r < TRIAL_EXPLORE * 0.6 ? { on: false, why: "Vergleichsrun ohne" } : { on: true, why: `bewaehrt (${on.toFixed(1)} vs ${off.toFixed(1)})` };
+    return r < TRIAL_EXPLORE ? { on: true, why: `erneuter Versuch (${on.toFixed(1)} vs ${off.toFixed(1)})` } : { on: false, why: null };
+  }
+
+  function creditTrials(trials, wave, prevRuns) {
+    if (!trials?.length) return;
+    const waves = prevRuns.slice(-30).map(r => r.wave).sort((a, b) => a - b);
+    if (waves.length < 5) return;
+    const med = waves[Math.floor(waves.length / 2)];
+    const delta = clamp(wave - med, -80, 80);
+    for (const t of trials) {
+      const e = trialEntry(t.key)[t.on ? "on" : "off"];
+      e.n++;
+      e.sum += delta;
+    }
+    ap.memoryDirty = true;
+  }
+
   /** Wie viele Wellen kamen die letzten Runs, die fromWave erreicht hatten, im Schnitt noch weiter? */
   function expectedRemaining(fromWave, runs) {
     let n = 0;
@@ -357,6 +401,7 @@
     mem.bestWave = Math.max(mem.bestWave, wave);
 
     for (const id of new Set(run.starters)) credit("starters", id, wave);
+    safe(() => creditTrials(run.trials, wave, mem.runs.slice(0, -1)), null);
     if (run.lead) credit("leads", run.lead, wave);
     const lastCarry = safe(() => carryOf(s), null);
     if (lastCarry) credit("carries", spKey(lastCarry), wave);
@@ -842,6 +887,7 @@
     ap.turnState.set(tkey, tstate);
     if (ap.turnState.size > 50) ap.turnState.delete(ap.turnState.keys().next().value);
 
+    if (!ap.MoveCtor) ap.MoveCtor = safe(() => me.getMoveset().find(Boolean)?.constructor, null);
     let moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
     // Ab 2.5: Gegen Trainer und Bosse keine Attacken, die 2-3 Runden festlegen (Wutanfall, Fuchtler,
     // Blaettertanz), solange eine andere Attacke brauchbar trifft. Sonst kann der Bot nicht mehr wechseln.
@@ -1826,6 +1872,8 @@
     }
     const team = bestTeam?.picks ?? [];
     ensureRun().lead = team[0]?.id;
+    ensureRun().trials = [];
+    ap.starterTypes = speciesTypes;
     log(`Team-Typen: ${team.map(c => typesFor(c.id).map(t => TYPE_NAMES[t]).join("/")).join(", ")} (Typ-Wertung ${Math.round(teamTypeScore(team.map(c => typesFor(c.id)), w))})`);
     return team.map(c => makeStarter(s, c.id, h)).filter(Boolean);
   }
@@ -1953,6 +2001,64 @@
     );
   }
 
+  const ALL_MOVE_IDS = Array.from({ length: 1000 }, (_, i) => i + 1);
+
+  /**
+   * Alle Attacken, die die Starterauswahl fuer diese Art anbietet (mit oder ohne Ei-Attacken).
+   * Das Spiel filtert ein gespeichertes Moveset auf die erlaubten Attacken; mit allen Attacken-IDs als
+   * "gespeichertem Moveset" liefert es also die vollstaendige Liste. Der Spielstand bleibt unveraendert.
+   */
+  function starterMoveOptions(s, id, h, withEggs) {
+    const sd = s.gameData.starterData[id];
+    const keepSet = sd.moveset;
+    const keepEgg = sd.eggMoves;
+    try {
+      sd.moveset = ALL_MOVE_IDS;
+      if (!withEggs) sd.eggMoves = 0;
+      h.setStarter(id, false);
+      return (h.starterMoveset ?? []).slice();
+    } finally {
+      sd.moveset = keepSet;
+      sd.eggMoves = keepEgg;
+      safe(() => h.setStarter(id, false));
+    }
+  }
+
+  function starterMoveValue(move, types) {
+    if (!move) return 0;
+    if (move.category === MoveCategory.STATUS) return selfBoostMove(move) ? 45 : 8;
+    const power = move.power > 0 ? move.power : 60;
+    return power * accuracyOf(move) * (types.includes(move.type) ? 1.5 : 1) * (hasAttr(move, "RechargeAttr") ? 0.6 : 1);
+  }
+
+  /** Bestes Moveset aus allen angebotenen Attacken; null, wenn keine Ei-Attacke hineinkommt. */
+  function eggMoveset(s, id, h) {
+    if (!ap.MoveCtor || !(s.gameData.starterData[id]?.eggMoves > 0)) return null;
+    const all = starterMoveOptions(s, id, h, true);
+    const base = new Set(starterMoveOptions(s, id, h, false));
+    const eggIds = all.filter(m => !base.has(m));
+    if (!eggIds.length) return null;
+    const types = ap.starterTypes?.get(id) ?? [];
+    const objs = all.map(mid => ({ mid, move: safe(() => new ap.MoveCtor(mid).getMove(), null) })).filter(x => x.move);
+    const picked = [];
+    while (picked.length < 4) {
+      let best = null;
+      for (const x of objs) {
+        if (picked.includes(x)) continue;
+        let v = starterMoveValue(x.move, types);
+        const dmg = x.move.category !== MoveCategory.STATUS;
+        if (dmg && picked.some(p => p.move.category !== MoveCategory.STATUS && p.move.type === x.move.type)) v *= 0.5;
+        if (!dmg && picked.some(p => p.move.category === MoveCategory.STATUS)) v *= 0.3;
+        if (!best || v > best.v) best = { x, v };
+      }
+      if (!best) break;
+      picked.push(best.x);
+    }
+    const eggsIn = picked.filter(p => eggIds.includes(p.mid));
+    if (!eggsIn.length) return null;
+    return { moveset: picked.map(p => p.mid), eggNames: eggsIn.map(p => moveName(p.move)) };
+  }
+
   function makeStarter(s, id, h) {
     const gd = s.gameData;
     const dex = gd.dexData[id];
@@ -1961,7 +2067,7 @@
     // DexAttr: NON_SHINY=1, SHINY=2, MALE=4, FEMALE=8, DEFAULT_VARIANT=16 ...
     const female = !(caught & 4n) && !!(caught & 8n);
     const abilityAttr = sd.abilityAttr ?? 1;
-    const abilityIndex = abilityAttr & 1 ? 0 : abilityAttr & 2 ? 1 : abilityAttr & 4 ? 2 : 0;
+    let abilityIndex = abilityAttr & 1 ? 0 : abilityAttr & 2 ? 1 : abilityAttr & 4 ? 2 : 0;
     const natureAttr = BigInt(dex.natureAttr ?? 0);
     let nature = 0;
     for (let n = 0; n < 25; n++) {
@@ -1976,6 +2082,28 @@
       safe(() => h.setStarter(id, false));
       const ms = safe(() => h.starterMoveset?.slice(0), null);
       if (Array.isArray(ms) && ms.length) moveset = ms;
+    }
+    // Ab 2.6: versteckte Faehigkeit und Ei-Attacken ausprobieren und bewerten
+    const name = safe(() => h.starterContainers.find(c => c?.species?.speciesId === id).species.getName(), String(id));
+    const run = ensureRun();
+    if (abilityAttr & 4) {
+      const d = trialDecide(`ha:${id}`);
+      (run.trials ||= []).push({ key: `ha:${id}`, on: d.on });
+      if (d.on) {
+        abilityIndex = 2;
+        log(`${name}: versteckte Faehigkeit (${d.why})`);
+      }
+    }
+    if (h) {
+      const egg = safe(() => eggMoveset(s, id, h), null);
+      if (egg) {
+        const d = trialDecide(`egg:${id}`);
+        (run.trials ||= []).push({ key: `egg:${id}`, on: d.on });
+        if (d.on) {
+          moveset = egg.moveset;
+          log(`${name}: Ei-Attacken ${egg.eggNames.join(", ")} (${d.why})`);
+        }
+      }
     }
     return {
       speciesId: id,

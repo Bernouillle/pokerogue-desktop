@@ -80,6 +80,16 @@ In Welle 145 und 195 hat die Rivalin als letztes Pokemon immer Rayquaza (Boss, D
 - laesst einen Notwechsel vor sicherem K.O. (Gefahr ab 1) nicht mehr vom Netz ueberstimmen (gilt in allen Kaempfen);
 - protokolliert jeden Rivalenkampf mit beiden Teams ("Rivalenkampf W145: ...").
 
+### Neues ausprobieren: versteckte Faehigkeit und Ei-Attacken (ab 2.6)
+
+Hat ein Starter eine freigeschaltete versteckte Faehigkeit oder Ei-Attacken, probiert der Autopilot sie aus und
+bewertet sie in den Lerndaten (`trials`): Jeder Run zaehlt mit den Wellen ueber oder unter dem Median der letzten
+30 Runs, getrennt nach mit und ohne. Eine Neuerung laeuft mindestens 8 Runs, bevor sie verworfen werden kann. Danach
+bleibt sie an, wenn sie nicht klar schlechter ist; verworfene Neuerungen werden in 15 % der Runs erneut probiert, und
+bewaehrte bekommen gelegentlich einen Vergleichsrun ohne. Die Ei-Attacken baut er in das beste Moveset aus allen
+Attacken ein, die die Starterauswahl anbietet (Staerke, gleicher Typ, Typvielfalt). Ei-Attacken kann er erst nach
+dem ersten Kampf seit App-Start bewerten.
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet
