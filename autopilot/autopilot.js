@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.2.0
+// @version  2.3.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.2.0";
+  const VERSION = "2.3.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -47,6 +47,8 @@
   const SaveSlotUiMode = { LOAD: 0, SAVE: 1 };
   const PokeballType = { POKEBALL: 0, GREAT_BALL: 1, ULTRA_BALL: 2, ROGUE_BALL: 3, MASTER_BALL: 4 };
   const MAX_WAVE = 200;
+  // Neue Arten (noch nie gefangen) werden nur vor dieser Welle gefangen. Feste Regel, lernt nicht mit (ab 2.3).
+  const NEW_SPECIES_CATCH_BEFORE_WAVE = 185;
 
   // ---------------------------------------------------------------------------
   // Grundwerte der Strategie. Der Lernteil passt "params" nach jedem Run an.
@@ -761,9 +763,46 @@
     return { command: Command.BALL, cursor: ball, why: `Fange Shiny ${pname(foe)} (Versuch ${ap.shinyTries})` };
   }
 
+  /** Hat der Spielstand diese Art noch nie gefangen (egal ob normal oder Shiny)? */
+  function isNewSpecies(s, foe) {
+    const caught = safe(() => BigInt(s.gameData.dexData[foe.species.speciesId].caughtAttr ?? 0), 1n);
+    return caught === 0n;
+  }
+
+  /**
+   * Neue Arten fangen (ab 2.3): Pokemon, die der Spielstand noch nie gefangen hat, auch bei vollem Team.
+   * Das Spiel traegt sie beim Fangen in den Pokedex ein (danach "nicht behalten"); so waechst die Starterauswahl.
+   * Nur vor Welle 185, nicht bei Bossen, ohne Meisterball, hoechstens 3 Baelle je Welle und nur, solange der
+   * aktive Kaempfer den naechsten Treffer sicher uebersteht.
+   */
+  function tryCatchNewSpecies(s, foes, me) {
+    const battle = s.currentBattle;
+    if (battle.battleType !== BattleType.WILD || foes.length !== 1) return null;
+    if (battle.waveIndex >= NEW_SPECIES_CATCH_BEFORE_WAVE) return null;
+    const foe = foes[0];
+    if (safe(() => foe.isBoss(), false)) return null;
+    if (!isNewSpecies(s, foe)) return null;
+    const counts = s.pokeballCounts ?? {};
+    const ball = [PokeballType.ULTRA_BALL, PokeballType.GREAT_BALL, PokeballType.ROGUE_BALL, PokeballType.POKEBALL].find(
+      b => (counts[b] ?? 0) > 0,
+    );
+    if (ball === undefined) return null;
+    if (ap.newSpeciesWave !== battle.waveIndex) {
+      ap.newSpeciesWave = battle.waveIndex;
+      ap.newSpeciesTries = 0;
+      log(`Neue Art entdeckt: ${pname(foe)}`);
+    }
+    if (ap.newSpeciesTries >= 3) return null;
+    if (me.getHpRatio() < 0.5 || threatTo(me, foe) >= 0.6) return null;
+    ap.newSpeciesTries++;
+    return { command: Command.BALL, cursor: ball, why: `Fange neue Art ${pname(foe)} (Versuch ${ap.newSpeciesTries})` };
+  }
+
   function tryCatch(s, foes, me, best) {
     const shiny = tryCatchShiny(s, foes, me);
     if (shiny) return shiny;
+    const fresh = tryCatchNewSpecies(s, foes, me);
+    if (fresh) return fresh;
     const battle = s.currentBattle;
     const params = P();
     if (battle.battleType !== BattleType.WILD || foes.length !== 1 || battle.double) return null;
