@@ -48,6 +48,24 @@ dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter,
 - **Items** werden nach ihrer Wirkung bewertet (Heilung nach fehlender KP, Typ-Verstaerker passend zur besten
   Attacke, Bonbons an den Hauptträger usw.).
 
+### Gegner vorhersagen (ab 2.4)
+
+Die Gegner-KI von PokeRogue folgt festen Regeln. Der Autopilot rechnet sie mit den Funktionen des Spiels nach:
+
+- **Attackenwahl**: Kann eine Attacke unser Pokemon besiegen, nimmt die KI eine solche. Sonst bewertet sie jede
+  Attacke (Nutzen, Typ-Effektivitaet, gleicher Typ) und nimmt meist die beste: Trainer und Bosse weichen nur zur
+  naechsten aus, wenn die fast gleich gut ist, wilde Pokemon mit 3/8. Die **Gefahr** fuer unser Pokemon ist der
+  daraus erwartete Schaden, mindestens aber der Schaden jeder Attacke, die mit 20 % oder mehr kommt (bis 2.3: immer
+  die staerkste Attacke). Beim eigenen Wechsel trifft die gegen das aktive Pokemon gewaehlte Attacke den Einwechsler.
+- **Gegnerwechsel**: Ein Trainer wechselt, wenn ein Reservist gegen unser aktives Pokemon mindestens 3-mal so gut
+  dasteht (Boss-Trainer 2-mal, nach jedem Wechsel schwerer). Sagt die Rechnung einen Wechsel voraus, spielt der
+  Autopilot gegen den Einwechsler: gratis wechseln, wenn wir gegen ihn schlecht stehen, sonst sicher boosten oder
+  die beste Attacke gegen ihn.
+- **Freier Wechsel**: Der Autopilot stellt den Kampfstil auf *Wechsel*. Zu Beginn wilder Kaempfe fragt das Spiel dann,
+  ob gewechselt werden soll (der Gegner trifft dabei nicht). Gewechselt wird gegen Bosse, bei grosser Gefahr oder wenn
+  unsere Attacken kaum wirken, und nur zu einem deutlich besseren Pokemon. Nach einem K.O. bei Trainern bietet diese
+  Spielversion keinen freien Wechsel an; der Trainer schickt das Pokemon mit der besten Wertung gegen unser aktives.
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet

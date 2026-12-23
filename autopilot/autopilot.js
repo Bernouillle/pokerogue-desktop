@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.3.0
+// @version  2.4.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.3.0";
+  const VERSION = "2.4.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -47,6 +47,7 @@
   const SaveSlotUiMode = { LOAD: 0, SAVE: 1 };
   const PokeballType = { POKEBALL: 0, GREAT_BALL: 1, ULTRA_BALL: 2, ROGUE_BALL: 3, MASTER_BALL: 4 };
   const MAX_WAVE = 200;
+  const AiType = { RANDOM: 0, SMART_RANDOM: 1, SMART: 2 }; // Gegner-KI (src/enums/ai-type.ts)
   // Neue Arten (noch nie gefangen) werden nur vor dieser Welle gefangen. Feste Regel, lernt nicht mit (ab 2.3).
   const NEW_SPECIES_CATCH_BEFORE_WAVE = 185;
 
@@ -478,8 +479,8 @@
     return speedOf(me, foe) > speedOf(foe, me);
   }
 
-  /** Staerkster Treffer, den foe gegen target landen kann (Anteil an aktuellen HP). */
-  function threatTo(target, foe) {
+  /** Staerkster Treffer, den foe gegen target landen kann (Anteil an aktuellen HP). Schlimmster Fall. */
+  function worstThreatTo(target, foe) {
     let best = 0;
     for (const pm of safe(() => foe.getMoveset(), [])) {
       if (!pm) continue;
@@ -489,6 +490,92 @@
       best = Math.max(best, d);
     }
     return best / Math.max(1, target.hp);
+  }
+
+  /**
+   * Ab 2.4: Welche Attacke waehlt die Gegner-KI gegen victim, mit welcher Wahrscheinlichkeit?
+   * Nachgerechnet wie im Spiel (Pokemon.getNextMove, src/field/pokemon.ts): Kann eine Attacke victim besiegen,
+   * kommen nur solche Attacken in Frage. Jede Attacke bekommt eine Wertung (Nutzen fuer den Anwender + Schaden
+   * am Ziel, mal Typ-Effektivitaet, mal 1,5 bei gleichem Typ). Bosse und Trainer (SMART) nehmen die beste und
+   * weichen mit (Wertung der naechsten / Wertung dieser) * 50 % zur naechsten aus, wilde Pokemon (SMART_RANDOM)
+   * mit 3/8. Ohne Zufall nachgerechnet; das Spiel wuerfelt selbst. null, wenn nicht berechenbar.
+   */
+  function enemyMoveOdds(foe, victim) {
+    if (safe(() => foe.isPlayer(), true) || !victim) return null;
+    const key = `${safe(() => scene().currentBattle.waveIndex, 0)}:${safe(() => scene().currentBattle.turn, 0)}:${safe(() => foe.id, "?")}:${safe(() => victim.id, "?")}`;
+    const cache = (ap.moveOddsCache ||= new Map());
+    if (cache.has(key)) return cache.get(key);
+    if (cache.size > 200) cache.clear();
+    const res = safe(() => computeEnemyMoveOdds(foe, victim), null);
+    cache.set(key, res);
+    return res;
+  }
+
+  function computeEnemyMoveOdds(foe, victim) {
+    if (foe.getMoveQueue().length) return null; // laufende Mehrzug-Attacke: unklar, schlimmster Fall
+    let pool = foe.getMoveset().filter(m => m && safe(() => m.isUsable(foe, false, true)[0], false));
+    if (!pool.length) return null; // Verzweifler
+    const encore = safe(() => foe.summonData.tags.find(t => t.tagType === "ENCORE"), null);
+    if (encore) pool = pool.filter(m => m.moveId === encore.moveId);
+    if (pool.length === 1) return [{ move: pool[0].getMove(), p: 1 }];
+    if (foe.aiType === AiType.RANDOM) return pool.map(m => ({ move: m.getMove(), p: 1 / pool.length }));
+    const ko = pool.filter(m => {
+      const move = m.getMove();
+      return move.category !== MoveCategory.STATUS && safe(() => move.applyConditions(foe, victim, -1, true), true) && damageOf(foe, victim, move) >= victim.hp;
+    });
+    if (ko.length) pool = ko;
+    const scored = pool.map(m => {
+      const move = m.getMove();
+      let v = move.getUserBenefitScore(foe, victim, move) - move.getTargetBenefitScore(foe, victim, move);
+      if (!Number.isFinite(v)) v = 0;
+      if (!safe(() => move.applyConditions(foe, victim, -1, true), true)) v = -20;
+      else if (safe(() => move.is("AttackMove"), move.category !== MoveCategory.STATUS)) {
+        v *= safe(() => victim.getMoveEffectiveness(foe, move, !victim.waveData.abilityRevealed, undefined, undefined, true), 1);
+        if (safe(() => foe.isOfType(move.type), false)) v *= 1.5;
+        if (!v) v = -20;
+      }
+      return { move, v };
+    });
+    scored.sort((a, b) => b.v - a.v);
+    const out = [];
+    let rest = 1;
+    for (let i = 0; i < scored.length; i++) {
+      let adv = 0;
+      if (i < scored.length - 1) {
+        if (foe.aiType === AiType.SMART_RANDOM) adv = 3 / 8;
+        else {
+          const r = scored[i + 1].v / scored[i].v;
+          adv = r >= 0 ? clamp(Math.round(r * 50) / 100, 0, 1) : 0;
+        }
+      }
+      out.push({ move: scored[i].move, p: rest * (1 - adv) });
+      rest *= adv;
+    }
+    return out;
+  }
+
+  /**
+   * Gefahr durch foe fuer target (Anteil an den aktuellen KP), ab 2.4 nach der nachgerechneten Attackenwahl:
+   * Die KI waehlt ihre Attacke gegen das Pokemon, das gerade gegen sie steht; wird gewechselt, trifft dieselbe
+   * Attacke den Einwechsler. Gezaehlt wird der erwartete Schaden, aber mindestens der Schaden jeder Attacke,
+   * die mit 20 % oder mehr kommt (vorsichtig bleiben). Ohne Berechnung: schlimmster Fall wie bis 2.3.
+   */
+  function threatTo(target, foe) {
+    const battle = safe(() => scene().currentBattle, null);
+    // Waehlt der Gegner seine Attacke erst nach dem Wechsel (freier Wechsel, Ersatz nach K.O.): schlimmster Fall
+    if (!battle || battle.double || ap.worstCaseThreat) return worstThreatTo(target, foe);
+    const victim = safe(() => (foe.isOnField() ? scene().getPlayerField().find(p => p?.isActive(true)) : target), null) ?? target;
+    const odds = enemyMoveOdds(foe, victim);
+    if (!odds) return worstThreatTo(target, foe);
+    let expected = 0;
+    let likely = 0;
+    for (const { move, p } of odds) {
+      if (move.category === MoveCategory.STATUS || p <= 0) continue;
+      const d = (damageOf(foe, target, move) * 0.925 * accuracyOf(move)) / Math.max(1, target.hp);
+      expected += p * d;
+      if (p >= 0.2) likely = Math.max(likely, d);
+    }
+    return Math.max(expected, likely);
   }
 
   function threatFromAll(target, foes) {
@@ -588,6 +675,76 @@
     return { command: Command.POKEMON, cursor: c.i, fixed: true };
   }
 
+  /**
+   * Ab 2.4: Wechselt der Trainer gleich? Gleiche Rechnung wie im Spiel (EnemyCommandPhase): Ein Reservist mit
+   * mindestens 3-facher Matchup-Wertung gegen unser aktives Pokemon (2-fach bei Boss-Trainern; nach jedem Wechsel
+   * schwerer) wird eingewechselt. Nur Einzelkaempfe und nur, wenn genau ein Reservist die beste Wertung hat
+   * (sonst wuerfelt das Spiel). Gibt das einwechselnde Pokemon zurueck oder null.
+   */
+  function predictEnemySwitch(s, foe) {
+    const battle = s.currentBattle;
+    const trainer = battle.trainer;
+    if (!trainer || battle.double || !foe) return null;
+    if (safe(() => foe.getMoveQueue().length, 1) !== 0 || safe(() => foe.isTrapped(), true)) return null;
+    const scores = safe(() => trainer.getPartyMemberMatchupScores(foe.trainerSlot, true), []) ?? [];
+    if (!scores.length) return null;
+    const opps = safe(() => foe.getOpponents(), []) ?? [];
+    if (!opps.length) return null;
+    const current = opps.reduce((a, o) => a + safe(() => foe.getMatchupScore(o), 0), 0) / opps.length;
+    const top = Math.max(...scores.map(x => x[1]));
+    const n = battle.enemySwitchCounter ?? 0;
+    const mult = 1 - (n ? Math.pow(0.1, 1 / n) : 0);
+    if (!(top * mult >= current * (safe(() => trainer.config.isBoss, false) ? 2 : 3))) return null;
+    const best = scores.filter(x => x[1] === top);
+    if (best.length !== 1) return null;
+    return s.getEnemyParty()[best[0][0]] ?? null;
+  }
+
+  /**
+   * Zug, wenn der Gegner gleich wechselt: Der Einwechsler greift in dieser Runde nicht an. Also gratis
+   * wechseln (wenn wir gegen ihn schlecht stehen) oder sicher boosten, sonst die beste Attacke gegen ihn.
+   */
+  function vsIncoming(s, me, foe, incoming, moves, ally) {
+    const battle = s.currentBattle;
+    if (ap.predictKey !== `${battle.waveIndex}:${battle.turn}`) {
+      ap.predictKey = `${battle.waveIndex}:${battle.turn}`;
+      log(`Gegner wechselt vermutlich: ${pname(foe)} -> ${pname(incoming)}`);
+    }
+    const next = [incoming];
+    const myMatch = matchup(me, next);
+    if (!safe(() => me.isTrapped([]), false) && (ap.switchesThisWave ?? 0) < 2) {
+      const cand = benchCandidates(s)
+        .filter(c => c.p.level >= me.level - 6 && worstThreatTo(c.p, incoming) < 0.8)
+        .map(c => ({ ...c, m: matchup(c.p, next) }))
+        .sort((a, b) => b.m - a.m)[0];
+      if (cand && cand.m - myMatch >= 0.3 && worstThreatTo(me, incoming) >= 0.5) {
+        ap.switchesThisWave = (ap.switchesThisWave ?? 0) + 1;
+        ap.lastSwitchTurn = battle.turn;
+        ap.lastSwitchWave = battle.waveIndex;
+        log(`Wechsel gegen Einwechsler: ${pname(me)} -> ${pname(cand.p)} (Vorteil ${(cand.m - myMatch).toFixed(2)})`);
+        return { command: Command.POKEMON, cursor: cand.i, fixed: true };
+      }
+    }
+    const threatNext = worstThreatTo(me, incoming);
+    if (threatNext < 0.5 && me.getHpRatio() > 0.5) {
+      for (const m of moves) {
+        const a = selfBoostMove(m.move);
+        if (!a) continue;
+        const relevant = a.stats.filter(st => [Stat.ATK, Stat.SPATK, Stat.SPD].includes(st));
+        if (relevant.length && Math.max(...relevant.map(st => me.getStatStage(st))) < 2) {
+          return { command: Command.FIGHT, cursor: m.index, target: me.getBattlerIndex(), why: `Boost ${moveName(m.move)} (Gegner wechselt)`, fixed: true };
+        }
+      }
+    }
+    let best = null;
+    for (const m of moves) {
+      const r = safe(() => moveScore(me, m.move, incoming, next, ally), { score: -1 });
+      if (!best || r.score > best.score) best = { ...m, score: r.score };
+    }
+    if (!best || best.score <= 0) return null;
+    return { command: Command.FIGHT, cursor: best.index, target: foe.getBattlerIndex(), why: `${moveName(best.move)} gegen Einwechsler ${pname(incoming)}`, fixed: true };
+  }
+
   function benchCandidates(s) {
     const party = s.getPlayerParty();
     return party
@@ -597,6 +754,7 @@
 
   function chooseCommand(s, phase) {
     ap.lastCmdCtx = null;
+    ap.worstCaseThreat = false;
     const ruleCmd = ruleCommand(s, phase);
     const ctx = ap.lastCmdCtx;
     if (!ctx) return ruleCmd;
@@ -621,6 +779,19 @@
 
     const moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
     ap.lastCmdCtx = { me, foes, ally, moves, battle };
+
+    // 0) Wechselt der Trainer gleich (ab 2.4)? Dann gegen den Einwechsler spielen.
+    if (foes.length === 1 && battle.battleType === BattleType.TRAINER && !battle.double) {
+      if (ap.switchWave !== battle.waveIndex) {
+        ap.switchWave = battle.waveIndex;
+        ap.switchesThisWave = 0;
+      }
+      const incoming = safe(() => predictEnemySwitch(s, foes[0]), null);
+      if (incoming) {
+        const cmd = safe(() => vsIncoming(s, me, foes[0], incoming, moves, ally), null);
+        if (cmd) return cmd;
+      }
+    }
 
     // 1) Angriffe bewerten
     let best = null;
@@ -2616,11 +2787,49 @@
     return best;
   }
 
+  /**
+   * Ab 2.4: freier Wechsel zu Beginn eines wilden Kampfes (Frage "Moechtest du wechseln?"). Gewechselt wird nur,
+   * wenn es zaehlt: gegen Bosse, wenn der Gegner unser Pokemon stark bedroht oder unsere Attacken kaum wirken,
+   * und nur zu einem Pokemon, das deutlich besser steht. Sonst bleibt der Hauptträger drin (Erfahrung).
+   */
+  function decideFreeSwitch(s, phase) {
+    ap.freeSwitch = null;
+    const battle = s.currentBattle;
+    if (battle.double) return false;
+    ap.worstCaseThreat = true;
+    try {
+      return freeSwitchChoice(s, phase, battle);
+    } finally {
+      ap.worstCaseThreat = false;
+    }
+  }
+
+  function freeSwitchChoice(s, phase, battle) {
+    const fieldIndex = safe(() => phase.fieldIndex, 0);
+    const me = s.getPlayerField()[fieldIndex];
+    const foes = s.getEnemyField().filter(p => p?.isActive(true));
+    if (!me || !foes.length) return false;
+    const boss = foes.some(f => safe(() => f.isBoss(), false));
+    const danger = threatFromAll(me, foes);
+    const myMatch = matchup(me, foes);
+    let myBest = 0;
+    for (const { move } of usableMoves(me)) for (const f of foes) myBest = Math.max(myBest, moveScore(me, move, f, foes, null).score);
+    if (!boss && danger < 0.6 && myBest >= 0.15) return false;
+    const cand = benchCandidates(s)
+      .filter(c => c.p.level >= me.level - 6 && c.p.getHpRatio() >= 0.5)
+      .map(c => ({ ...c, m: matchup(c.p, foes) }))
+      .sort((a, b) => b.m - a.m)[0];
+    if (!cand || cand.m - myMatch < 0.25) return false;
+    ap.freeSwitch = { slot: cand.i, wave: battle.waveIndex };
+    log(`Freier Wechsel: ${pname(me)} -> ${pname(cand.p)} (${boss ? "Boss, " : ""}Gefahr ${danger.toFixed(2)}, Vorteil ${(cand.m - myMatch).toFixed(2)})`);
+    return true;
+  }
+
   function handleConfirm(s, phase, h) {
     if (h.blockInput || Date.now() - ap.lastChange < ms(400)) return false;
     const name = phase?.phaseName;
     let yes = true;
-    if (name === "CheckSwitchPhase") yes = false;
+    if (name === "CheckSwitchPhase") yes = safe(() => decideFreeSwitch(s, phase), false);
     else if (name === "LearnMovePhase") {
       const d = learnDecision(phase);
       yes = d.confirms === 0 ? d.learn : true; // 2. Frage: "Nicht mehr versuchen?" -> Ja
@@ -2698,13 +2907,23 @@
 
     if (mode === PartyUiMode.FAINT_SWITCH || mode === PartyUiMode.POST_BATTLE_SWITCH) {
       if (!cb) return false;
+      // Freier Wechsel (ab 2.4): das in decideFreeSwitch gewaehlte Pokemon schicken
+      const fs = ap.freeSwitch;
+      ap.freeSwitch = null;
+      if (mode === PartyUiMode.POST_BATTLE_SWITCH && fs && fs.wave === safe(() => s.currentBattle.waveIndex, -1)) {
+        const p = party[fs.slot];
+        if (p && !p.isFainted() && !safe(() => p.isOnField(), false)) return call(fs.slot, PartyOption.SEND_OUT);
+      }
       const foes = s.getEnemyField().filter(p => p?.isActive(true));
+      // Der Gegner waehlt seine Attacke erst gegen den Ersatz: schlimmster Fall rechnen (ab 2.4)
+      ap.worstCaseThreat = true;
       // Matchup plus Vorrang fuer den Hauptträger; deutlich unterlevelte Pokemon nur im Notfall
       const top = Math.max(...party.filter(p => !p.isFainted()).map(p => p.level), 1);
       const cr = carryOf(s);
       const bench = benchCandidates(s)
         .map(c => ({ ...c, m: matchup(c.p, foes) + (c.p === cr ? 0.4 : 0) - Math.max(0, top - c.p.level - 4) * 0.1 }))
         .sort((a, b) => b.m - a.m);
+      ap.worstCaseThreat = false;
       if (!bench.length) return call(6, PartyOption.CANCEL);
       log(`Schicke ${pname(bench[0].p)} in den Kampf`);
       return call(bench[0].i, PartyOption.SEND_OUT);
@@ -2930,7 +3149,6 @@
       partyExpNotificationMode: 2, // SKIP
       skipSeenDialogues: true,
       enableTutorials: false,
-      battleStyle: 1, // SET: keine Wechsel-Frage zu Kampfbeginn
     },
     display: {
       enableMoveAnimations: false,
@@ -3011,6 +3229,12 @@
     } else {
       restoreSettings();
     }
+    // Ab 2.4 immer Kampfstil "Wechsel": Das Spiel fragt zu Beginn wilder Kaempfe, ob gewechselt werden soll
+    // (freier Wechsel, der Gegner trifft dabei nicht). Der Autopilot entscheidet selbst (decideFreeSwitch).
+    if (st.general && st.general.battleStyle !== 0) {
+      if (ap.savedBattleStyle === undefined) ap.savedBattleStyle = st.general.battleStyle;
+      st.general.battleStyle = 0;
+    }
   }
 
   function restoreSettings() {
@@ -3024,6 +3248,8 @@
     }
     if (g?.sound && ap.savedMute !== undefined) g.sound.mute = ap.savedMute;
     ap.savedSettings = null;
+    if (ap.savedBattleStyle !== undefined && ap.settingsObj?.general) ap.settingsObj.general.battleStyle = ap.savedBattleStyle;
+    ap.savedBattleStyle = undefined;
   }
 
   /** Wartezeit des Autopiloten, im Schnelldurchlauf verkuerzt. */
