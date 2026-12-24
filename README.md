@@ -101,6 +101,9 @@ dem ersten Kampf seit App-Start bewerten.
 - Die App versucht das Laden des Autopiloten nach einem Neuladen alle 30 s erneut und laedt nach 3 Fehlversuchen die
   Seite neu (hoechstens 5-mal), statt nach einem Versuch aufzugeben.
 - Rivalenplan wechselt nie in einen sicheren K.O.; das Protokoll zeigt Namen statt Nummern.
+- Startet das Spiel nach einem Neuladen der Seite nicht mehr, startet die App sich selbst neu (hoechstens einmal in
+  20 Minuten) und danach den Bot, wenn er vorher lief. Neuladen der Seite hat das Spiel in solchen Faellen nie wieder
+  in Gang gebracht, ein App-Neustart jedes Mal. Das Protokoll nennt dabei den Zustand der Seite und ihre letzten Fehler.
 
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
