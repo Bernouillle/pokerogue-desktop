@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.6.0
+// @version  2.7.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.6.0";
+  const VERSION = "2.7.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -220,6 +220,7 @@
     // Bis 2.1 wurden Belohnungen nach der Endwelle des Runs bewertet. Diese Zaehler waren verzerrt (Items der ersten
     // Wellen galten als schlecht, der Autopilot liess dadurch die meisten Belohnungen liegen) und werden verworfen.
     delete ap.memory.items;
+    if (ap.memory.starterStatsVersion !== 1) safe(() => rebuildStarterStats(ap.memory), null);
     log(`Lerndaten geladen: ${ap.memory.runs.length} Runs, beste Welle ${ap.memory.bestWave}`);
     if (!ap.net) await loadNet();
   }
@@ -242,6 +243,45 @@
   function statAvg(entry, prior = 0, priorN = 2) {
     if (!entry) return prior;
     return (entry.sum + prior * priorN) / (entry.n + priorN);
+  }
+
+  // ---------------------------------------------------------------- Starter-Lerndaten (ab 2.7)
+  // Starter und Anfuehrer werden aus den gespeicherten Runs neu berechnet, juengere Runs zaehlen mehr:
+  // Jeder Run davor zaehlt nur STARTER_DECAY-mal so viel (nach 14 Runs noch die Haelfte). So verdraengen
+  // alte Runs schwaecherer Bot-Versionen nicht die aktuellen Ergebnisse.
+  const STARTER_DECAY = 0.95;
+
+  function rebuildStarterStats(mem) {
+    const runs = mem.runs ?? [];
+    if (!runs.length) return;
+    const starters = {};
+    const leads = {};
+    let w = 1;
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const r = runs[i];
+      const ids = Array.isArray(r.starters) ? r.starters : [];
+      for (const id of new Set(ids)) {
+        const e = (starters[id] ||= { n: 0, sum: 0 });
+        e.n += w;
+        e.sum += w * r.wave;
+      }
+      if (ids.length) {
+        const e = (leads[ids[0]] ||= { n: 0, sum: 0 });
+        e.n += w;
+        e.sum += w * r.wave;
+      }
+      w *= STARTER_DECAY;
+    }
+    const round = t => {
+      for (const e of Object.values(t)) {
+        e.n = Math.round(e.n * 1000) / 1000;
+        e.sum = Math.round(e.sum * 10) / 10;
+      }
+      return t;
+    };
+    mem.starters = round(starters);
+    mem.leads = round(leads);
+    mem.starterStatsVersion = 1;
   }
 
   function globalAvgWave() {
@@ -401,6 +441,7 @@
     mem.bestWave = Math.max(mem.bestWave, wave);
 
     for (const id of new Set(run.starters)) credit("starters", id, wave);
+    safe(() => rebuildStarterStats(mem), null);
     safe(() => creditTrials(run.trials, wave, mem.runs.slice(0, -1)), null);
     if (run.lead) credit("leads", run.lead, wave);
     const lastCarry = safe(() => carryOf(s), null);
@@ -830,6 +871,7 @@
     const cand = benchCandidates(s)
       .filter(c => c.p.getHpRatio() >= 0.4)
       .map(c => ({ ...c, cs: counterScore(c.p, foe) }))
+      .filter(c => c.cs.danger < 1) // ab 2.7: nur wer den ersten Treffer uebersteht
       .sort((a, b) => b.cs.v - a.cs.v)[0];
     if (!cand) return null;
     const better = cand.cs.v > mine.v * 1.3 + 0.05;
@@ -888,6 +930,15 @@
     if (ap.turnState.size > 50) ap.turnState.delete(ap.turnState.keys().next().value);
 
     if (!ap.MoveCtor) ap.MoveCtor = safe(() => me.getMoveset().find(Boolean)?.constructor, null);
+    if (ap.memory && ap.namesWave !== battle.waveIndex) {
+      // Namen der Arten merken (fuer das Protokoll am Startbildschirm, ab 2.7)
+      ap.namesWave = battle.waveIndex;
+      const names = (ap.memory.names ||= {});
+      for (const p of s.getPlayerParty()) {
+        const id = safe(() => p.species.getRootSpeciesId?.() ?? p.species.speciesId, null);
+        if (id != null && !names[id]) names[id] = safe(() => p.species.getName(), null) ?? pname(p);
+      }
+    }
     let moves = usableMoves(me).filter(m => !tstate.failed.has(m.index));
     // Ab 2.5: Gegen Trainer und Bosse keine Attacken, die 2-3 Runden festlegen (Wutanfall, Fuchtler,
     // Blaettertanz), solange eine andere Attacke brauchbar trifft. Sonst kann der Bot nicht mehr wechseln.
@@ -2084,7 +2135,8 @@
       if (Array.isArray(ms) && ms.length) moveset = ms;
     }
     // Ab 2.6: versteckte Faehigkeit und Ei-Attacken ausprobieren und bewerten
-    const name = safe(() => h.starterContainers.find(c => c?.species?.speciesId === id).species.getName(), String(id));
+    const name =
+      safe(() => h.starterContainers.find(c => c?.species?.speciesId === id).species.getName(), null) ?? ap.memory?.names?.[id] ?? String(id);
     const run = ensureRun();
     if (abilityAttr & 4) {
       const d = trialDecide(`ha:${id}`);
@@ -2658,6 +2710,10 @@
         if (ap.lastActionKey === key) ap.sameActionCount++;
         else ap.sameActionCount = 0;
         ap.lastActionKey = key;
+        // Ab 2.7: In der Ei-Maschine wiederholen sich die Tasten absichtlich (Animationen ueberspringen). Ein
+        // zusaetzliches "Zurueck" der Wachfunktion leert dort die Menue-Kette, das Spiel haengt dann am Titel.
+        const inGacha = handlerName(h) === "EggGachaUiHandler" || (ap.gachaClosingAt && now - ap.gachaClosingAt < 8000);
+        if (inGacha) ap.sameActionCount = 0;
         if (ap.sameActionCount > 40 && now - ap.lastChange > 4000) {
           ap.stuckCount = (ap.stuckCount ?? 0) + 1;
           log(`Haengt fest bei ${key}, versuche Abbrechen`, "warn");

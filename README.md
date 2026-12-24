@@ -90,6 +90,16 @@ bewaehrte bekommen gelegentlich einen Vergleichsrun ohne. Die Ei-Attacken baut e
 Attacken ein, die die Starterauswahl anbietet (Staerke, gleicher Typ, Typvielfalt). Ei-Attacken kann er erst nach
 dem ersten Kampf seit App-Start bewerten.
 
+### Starter-Lerndaten und Stabilitaet (ab 2.7)
+
+- Starter und Anfuehrer werden aus den gespeicherten Runs berechnet, juengere Runs zaehlen mehr: Jeder Run davor
+  zaehlt 0,95-mal so viel, nach 14 Runs also noch die Haelfte. Alte Runs schwaecherer Versionen verdraengen so nicht
+  die aktuellen Ergebnisse.
+- In der Ei-Maschine drueckt die Wachfunktion kein zusaetzliches "Zurueck" mehr (das liess das Spiel am Titel haengen).
+- Die App versucht das Laden des Autopiloten nach einem Neuladen alle 30 s erneut und laedt nach 3 Fehlversuchen die
+  Seite neu (hoechstens 5-mal), statt nach einem Versuch aufzugeben.
+- Rivalenplan wechselt nie in einen sicheren K.O.; das Protokoll zeigt Namen statt Nummern.
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet

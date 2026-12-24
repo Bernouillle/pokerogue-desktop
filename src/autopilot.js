@@ -295,10 +295,40 @@ async function updateFromRemote(getWin) {
   }
 }
 
+let loadToken = 0;
+let pageReloads = 0;
+
+/**
+ * Autopilot einsetzen und, wenn das Spiel noch nicht bereit ist, weiter versuchen: alle 30 s erneut,
+ * nach 3 Fehlversuchen die Seite neu laden (hoechstens 5-mal hintereinander). Bis 1.x gab die App nach
+ * einem Versuch auf, dann stand der Autopilot bis zum naechsten Start still.
+ */
+async function injectWithRetry(win, startFn) {
+  const token = ++loadToken;
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    if (token !== loadToken || !win || win.isDestroyed()) return;
+    const ok = await inject(win, { start: startFn() });
+    if (ok) {
+      pageReloads = 0;
+      return;
+    }
+    if (token !== loadToken || win.isDestroyed()) return;
+    if (attempt === 3 && pageReloads < 5) {
+      pageReloads++;
+      log.warn(`Autopilot: Spiel nach ${attempt} Versuchen nicht bereit, lade die Seite neu (${pageReloads}/5)`);
+      win.webContents.reload();
+      return; // did-finish-load startet den naechsten Durchgang
+    }
+    log.warn(`Autopilot: neuer Ladeversuch in 30 s (Versuch ${attempt + 1})`);
+    await new Promise(r => setTimeout(r, 30_000));
+  }
+  log.error("Autopilot: Spiel wurde nicht bereit, bitte die App neu starten");
+}
+
 /** Fuer jedes (Neu-)Laden der Spielseite: Autopilot einsetzen und ggf. starten. */
 function attach(win, { autostart }) {
   win.webContents.on("did-finish-load", () => {
-    inject(win, { start: autostart() || wantRunning });
+    injectWithRetry(win, () => autostart() || wantRunning);
   });
   // F8 direkt an der Tastatur abfangen. Ein reines Menue-Kuerzel reicht nicht: Unter Windows
   // gehen Tasten zuerst an die Spielseite, und das Spiel verschluckt sie (preventDefault),
