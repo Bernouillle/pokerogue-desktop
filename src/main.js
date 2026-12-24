@@ -44,7 +44,13 @@ let mainWindow = null;
 if (!SMOKE_TEST && !app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
+    // Steuerbefehl an die laufende App (z. B. "PokeRogue Desktop.exe --autopilot-start"): nicht nach vorn holen
+    const cmd = autopilotCommand(argv);
+    if (cmd) {
+      if (mainWindow) autopilot.setRunning(mainWindow, cmd === "start");
+      return;
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -52,6 +58,14 @@ if (!SMOKE_TEST && !app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(start);
 }
+
+/** --autopilot-start / --autopilot-stop aus der Befehlszeile (Fernsteuerung, z. B. durch Claude). */
+function autopilotCommand(argv) {
+  if (argv.includes("--autopilot-start")) return "start";
+  if (argv.includes("--autopilot-stop")) return "stop";
+  return null;
+}
+if (autopilotCommand(process.argv) === "start") autopilot.wantStart();
 
 const ONLINE_URL = "https://pokerogue.net/";
 // Seiten, die im Online-Fenster selbst laufen duerfen (Spiel + Anmeldung). Alles andere oeffnet der Standardbrowser.

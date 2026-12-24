@@ -29,6 +29,8 @@ Am Spiel selbst wird dafuer nichts veraendert: Der Autopilot ist eine eigene Dat
 dieselben Auswahlen trifft wie ein Mensch (Attacke, Wechsel, Belohnung, Starter, Speicherplatz ...).
 
 - Menue **Autopilot > Starten / Stoppen** oder **F8**. Optional: *Beim Oeffnen automatisch starten*.
+- Per Befehlszeile (auch wenn die App schon laeuft): `"PokeRogue Desktop.exe" --autopilot-start` bzw.
+  `--autopilot-stop`. Laeuft die App schon, geht der Befehl an sie, ohne ein zweites Fenster zu oeffnen.
 - Oben links zeigt eine kleine Anzeige Welle, Anzahl Runs, beste Welle und die letzten Entscheidungen.
 - Ohne laufenden Run startet er selbst einen neuen Classic-Run, waehlt Starter und einen **freien** Speicherplatz.
   Sind alle 5 Plaetze belegt, haelt er an. Nach einer Niederlage beginnt er den naechsten Run, nach einem Sieg haelt er an.
