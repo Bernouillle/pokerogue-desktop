@@ -243,6 +243,29 @@ async function toggle(win) {
   await win.webContents.executeJavaScript(running ? "window.__autopilot.stop('von Hand')" : "window.__autopilot.start()", true);
 }
 
+/**
+ * Autopilot per Befehl starten oder stoppen (Befehlszeile "--autopilot-start" / "--autopilot-stop",
+ * siehe main.js). Wie F8, aber ohne Umschalten: start startet nur, stop stoppt nur.
+ */
+async function setRunning(win, on) {
+  wantRunning = on;
+  if (!win || win.isDestroyed()) return;
+  log.info(`Autopilot per Befehl ${on ? "starten" : "stoppen"}`);
+  const loaded = await win.webContents.executeJavaScript("!!window.__autopilot", true).catch(() => false);
+  if (!loaded) {
+    if (on) await inject(win, { start: true });
+    return;
+  }
+  await win.webContents
+    .executeJavaScript(on ? "window.__autopilot.start()" : "window.__autopilot.stop('per Befehl')", true)
+    .catch(err => log.warn("Autopilot-Befehl fehlgeschlagen", err?.message ?? err));
+}
+
+/** Beim App-Start mit "--autopilot-start": Autopilot starten, sobald das Spiel geladen ist. */
+function wantStart() {
+  wantRunning = true;
+}
+
 /** Datei neu einlesen (z. B. nach Austausch) und, falls er lief, weiterlaufen lassen. */
 async function reload(win) {
   const running = await isRunning(win);
@@ -533,4 +556,4 @@ function menu(getWin, { autostart, setAutostart, extra = [] }) {
   };
 }
 
-module.exports = { registerWorker, inject, waitForGame, attach, registerIpc, menu, toggle, userDir, resolveScript, info, updateFromRemote };
+module.exports = { setRunning, wantStart, registerWorker, inject, waitForGame, attach, registerIpc, menu, toggle, userDir, resolveScript, info, updateFromRemote };
