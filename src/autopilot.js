@@ -170,6 +170,8 @@ function resolveScript() {
 
 let current = null; // zuletzt geladene Datei
 let wantRunning = false;
+/** Letzte Fehlermeldungen der Spielseite (fuer das Protokoll, wenn das Spiel nicht startet). */
+const recentErrors = [];
 
 function info() {
   return current ? `${current.version} (${current.source})` : "nicht geladen";
@@ -186,7 +188,9 @@ async function inject(win, { start = false } = {}) {
     // Erst laden, wenn das Spiel seinen Haken bereitgestellt hat.
     const ready = await waitForGame(win);
     if (!ready) {
-      log.warn("Autopilot: Spiel nicht bereit");
+      log.warn(`Autopilot: Spiel nicht bereit (${await gameState(win)})`);
+      const errors = recentErrors.splice(0);
+      if (errors.length) log.warn(`Autopilot: letzte Fehler der Spielseite: ${errors.join(" | ")}`);
       return false;
     }
     await win.webContents.executeJavaScript(`${script.code}\n;void 0;`, true);
@@ -219,6 +223,58 @@ async function waitForGame(win, timeoutMs = 120_000) {
     await new Promise(r => setTimeout(r, 1000));
   }
   return false;
+}
+
+/** Kurzer Zustand der Spielseite fuer das Protokoll, wenn das Spiel nicht bereit wird. */
+async function gameState(win) {
+  if (!win || win.isDestroyed()) return "Fenster weg";
+  try {
+    return await win.webContents.executeJavaScript(
+      `(() => {
+        const g = globalThis.__pokerogue?.game;
+        const scenes = g?.scene?.getScenes?.(true)?.map(s => s.sys.settings.key).join(",") ?? "-";
+        return "Seite " + document.readyState + ", Haken " + !!g + ", gestartet " + !!g?.isBooted + ", Szenen " + scenes;
+      })()`,
+      true,
+    );
+  } catch (err) {
+    return `Seite antwortet nicht (${err?.message ?? err})`;
+  }
+}
+
+/** Hat der Autopilot vor dem Neuladen gespielt? (Sein Merker bleibt liegen, solange er nicht neu geladen ist.) */
+async function hadResumeFlag(win) {
+  try {
+    return !!(await win.webContents.executeJavaScript('!!sessionStorage.getItem("pokerogueAutopilotResume")', true));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Letzter Ausweg, wenn das Spiel nach dem Neuladen der Seite nicht mehr startet: die ganze App neu
+ * starten. Ein Neustart von Hand hat das bisher jedes Mal geloest, Neuladen der Seite nie (24.12.2026).
+ * Hoechstens einmal in 20 Minuten, damit kein Endlos-Kreislauf entsteht.
+ */
+function relaunchApp(startBot) {
+  const marker = path.join(app.getPath("userData"), "autopilot-neustart.json");
+  let last = 0;
+  try {
+    last = JSON.parse(fs.readFileSync(marker, "utf8")).at ?? 0;
+  } catch {}
+  if (Date.now() - last < 20 * 60_000) {
+    log.error("Autopilot: Spiel wurde nach einem App-Neustart erneut nicht bereit, bitte die App von Hand neu starten");
+    return false;
+  }
+  try {
+    fs.writeFileSync(marker, JSON.stringify({ at: Date.now() }));
+  } catch {}
+  const args = process.argv.slice(1).filter(a => a !== "--autopilot-start" && a !== "--autopilot-stop");
+  if (startBot) args.push("--autopilot-start");
+  log.warn(`Autopilot: Spiel startet nicht mehr, starte die App neu${startBot ? " und den Bot danach" : ""}`);
+  app.relaunch({ args });
+  app.exit(0);
+  return true;
 }
 
 async function isRunning(win) {
@@ -336,6 +392,14 @@ async function injectWithRetry(win, startFn) {
       return;
     }
     if (token !== loadToken || win.isDestroyed()) return;
+    if (attempt === 2 && pageReloads > 0) {
+      // Die Seite wurde schon neu geladen (vom Autopilot oder hier) und das Spiel startet trotzdem nicht.
+      if (relaunchApp(wantRunning || (await hadResumeFlag(win)))) return;
+    }
+    if (attempt === 2 && pageReloads === 0 && (await hadResumeFlag(win))) {
+      // Der Autopilot hat die Seite selbst neu geladen, weil das Spiel hing: nicht noch einmal neu laden.
+      if (relaunchApp(true)) return;
+    }
     if (attempt === 3 && pageReloads < 5) {
       pageReloads++;
       log.warn(`Autopilot: Spiel nach ${attempt} Versuchen nicht bereit, lade die Seite neu (${pageReloads}/5)`);
@@ -350,6 +414,15 @@ async function injectWithRetry(win, startFn) {
 
 /** Fuer jedes (Neu-)Laden der Spielseite: Autopilot einsetzen und ggf. starten. */
 function attach(win, { autostart }) {
+  // Fehler der Spielseite merken (nur die letzten), um sie zu melden, falls das Spiel nicht startet.
+  win.webContents.on("console-message", event => {
+    if (event.level !== "error") return;
+    recentErrors.push(String(event.message).slice(0, 200));
+    if (recentErrors.length > 5) recentErrors.shift();
+  });
+  win.webContents.on("did-fail-load", (_e, code, desc, url, isMainFrame) => {
+    if (isMainFrame && code !== -3) log.warn(`Spielseite konnte nicht laden: ${code} ${desc} ${url}`);
+  });
   win.webContents.on("did-finish-load", () => {
     injectWithRetry(win, () => autostart() || wantRunning);
   });
