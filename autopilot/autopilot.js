@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.7.0
+// @version  2.7.1
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.7.0";
+  const VERSION = "2.7.1";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -3194,7 +3194,11 @@
       const top = Math.max(...party.filter(p => !p.isFainted()).map(p => p.level), 1);
       const cr = carryOf(s);
       const rq = foes.length === 1 && safe(() => isRivalRayquaza(s, foes[0]), false);
+      // Nach Kehrtwende o. ae. steht das eigene Pokemon schon nicht mehr auf dem Feld, belegt aber noch seinen
+      // Platz. Waehlt man es, wechselt das Spiel niemanden ein und der Kampf laeuft endlos ohne eigenes Pokemon.
+      const places = safe(() => s.currentBattle.getBattlerCount(), 1);
       const bench = benchCandidates(s)
+        .filter(c => c.i >= places)
         .map(c => ({
           ...c,
           // Gegen Rayquaza (ab 2.5): wer am meisten Schaden macht und den ersten Treffer uebersteht
