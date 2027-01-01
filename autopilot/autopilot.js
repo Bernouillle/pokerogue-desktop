@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.7.1
+// @version  2.8.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.7.1";
+  const VERSION = "2.8.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -50,6 +50,9 @@
   const AiType = { RANDOM: 0, SMART_RANDOM: 1, SMART: 2 }; // Gegner-KI (src/enums/ai-type.ts)
   // Neue Arten (noch nie gefangen) werden nur vor dieser Welle gefangen. Feste Regel, lernt nicht mit (ab 2.3).
   const NEW_SPECIES_CATCH_BEFORE_WAVE = 185;
+  // Austausch bei vollem Team (ab 2.8): bis zu dieser Welle, und nur ab diesem Gesamtvorteil (etwa in Basiswert-Punkten).
+  const SWAP_BEFORE_WAVE = 185;
+  const SWAP_MIN_GAIN = 60;
 
   // ---------------------------------------------------------------------------
   // Grundwerte der Strategie. Der Lernteil passt "params" nach jedem Run an.
@@ -1149,8 +1152,8 @@
     const battle = s.currentBattle;
     const params = P();
     if (battle.battleType !== BattleType.WILD || foes.length !== 1 || battle.double) return null;
-    if (battle.waveIndex > params.catchUntilWave) return null;
-    if (s.getPlayerParty().length >= 6) return null;
+    const full = s.getPlayerParty().length >= 6;
+    if (full ? battle.waveIndex >= SWAP_BEFORE_WAVE : battle.waveIndex > params.catchUntilWave) return null;
     const foe = foes[0];
     if (safe(() => foe.isBoss(), false)) return null;
     const bst = safe(() => foe.species.baseTotal, 0);
@@ -1160,7 +1163,11 @@
     const party = s.getPlayerParty();
     const weakest = Math.min(...party.map(p => safe(() => p.species.baseTotal, 999)));
     // Ein volles Team ist wichtig: bis 4 Pokemon wird fast alles gefangen, danach nur Staerkere.
-    const wanted = party.length < 4 ? bst >= 200 : bst >= Math.min(params.catchMinBst, weakest + 40);
+    // Ab 2.8: Schliesst das Pokemon Typ-Luecken im Team, darf es etwas schwaecher sein. Bei vollem Team wird nur
+    // gefangen, wenn es ein Teammitglied klar verbessert (swapPlan).
+    const plan = full ? swapPlan(s, foe) : null;
+    const need = Math.min(params.catchMinBst, weakest + 40);
+    const wanted = full ? !!plan : party.length < 4 ? bst >= 200 : bst >= need || bst >= Math.max(300, need - coverBonus(s, foe));
     if (!wanted) return null;
     // Nicht endlos werfen: hoechstens 3 Baelle pro Welle und nur, solange wir sicher stehen
     if (ap.catchWave !== battle.waveIndex) {
@@ -1174,7 +1181,154 @@
     const lowRisk = threatTo(me, foe) < 0.35;
     if (!lowRisk) return null;
     ap.catchTries++;
-    return { command: Command.BALL, cursor: ball, why: `Fangen ${pname(foe)} (BST ${bst})` };
+    return { command: Command.BALL, cursor: ball, why: `Fangen ${pname(foe)} (BST ${bst}${plan ? `, Ersatz fuer ${pname(plan.out)}` : ""})` };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Team verbessern (ab 2.8): schwaches Mitglied gegen ein gefangenes Pokemon tauschen
+  // ---------------------------------------------------------------------------
+  /** Dauerhafte Typen (ohne Veraenderungen im Kampf) und Typen der Angriffs-Attacken. */
+  function typeProfile(p) {
+    const form = safe(() => p.getSpeciesForm(true), null) ?? p.species;
+    const def = [form.type1, form.type2].filter(t => t != null && t >= 0 && t <= 17);
+    const atk = new Set();
+    for (const pm of safe(() => p.getMoveset(), [])) {
+      const move = safe(() => pm.getMove(), null);
+      if (!move || move.category === MoveCategory.STATUS || move.type < 0 || move.type > 17) continue;
+      if ((move.power ?? 0) >= 40) atk.add(move.type);
+    }
+    return { def, atk: atk.size ? [...atk] : def };
+  }
+
+  /** Wie wichtig ist jeder Typ? Gelernte Boss-Typen; spaeter zaehlen Rayquaza (145/195) und Endynalos (200) mit. */
+  function coverWeights(wave) {
+    const w = bossTypeWeights();
+    if (wave >= 60) {
+      w[T.Drache] *= 1.5;
+      w[T.Gift] *= 1.2;
+    }
+    return w;
+  }
+
+  /**
+   * Typ-Abdeckung eines Teams: Fuer jeden Gegnertyp soll jemand eine sehr effektive Attacke haben, und gegen
+   * jeden Angriffstyp soll jemand resistent sein. Schlimm sind offene Schwachstellen: mehrere Mitglieder
+   * anfaellig, niemand resistent. Liefert die Wertung und die offenen Schwachstellen.
+   */
+  function teamCover(profiles, w) {
+    let score = 0;
+    const open = [];
+    const atk = new Set(profiles.flatMap(x => x.atk));
+    for (let t = 0; t < 18; t++) {
+      let best = 0;
+      for (const a of atk) best = Math.max(best, TYPE_CHART[a][t]);
+      if (best >= 2) score += 3 * w[t];
+      else if (best < 1) score -= 4 * w[t];
+      let weak = 0;
+      let resist = 0;
+      for (const x of profiles) {
+        const e = typeEff(t, x.def);
+        if (e > 1) weak++;
+        else if (e < 1) resist++;
+      }
+      if (!resist) score -= w[t];
+      if (weak >= 2 && !resist) {
+        score -= 5 * w[t];
+        open.push(t);
+      }
+      if (weak - resist >= 2) score -= (weak - resist - 1) * 3 * w[t];
+    }
+    const counts = {};
+    for (const t of profiles.flatMap(x => x.def)) counts[t] = (counts[t] ?? 0) + 1;
+    for (const c of Object.values(counts)) if (c > 1) score -= (c - 1) * 3;
+    return { score, open };
+  }
+
+  /** Nachlass beim geforderten Basiswert (0 bis 80), wenn foe die Typ-Abdeckung eines nicht vollen Teams verbessert. */
+  function coverBonus(s, foe) {
+    const w = coverWeights(safe(() => s.currentBattle.waveIndex, 0));
+    const team = s.getPlayerParty().map(typeProfile);
+    return clamp((teamCover([...team, typeProfile(foe)], w).score - teamCover(team, w).score) * 4, 0, 80);
+  }
+
+  /**
+   * Kampfwert eines Pokemon in Basiswert-Punkten: Basiswerte (plus bald anstehende Entwicklung), gemessen am
+   * hoechsten Level im Team, plus beste Attacke.
+   */
+  function memberStrength(p, topLevel) {
+    let bst = safe(() => p.getSpeciesForm(true).baseTotal, null) ?? safe(() => p.species.baseTotal, 300);
+    const evos = safe(() => p.species.getEvolutionLevels(), []) ?? [];
+    const soon = new Set(evos.map(e => e[1]).filter(l => l > p.level && l <= p.level + 12)).size;
+    if (soon) bst = Math.max(bst, Math.min(530, bst + 80 * soon));
+    let power = 0;
+    for (const pm of safe(() => p.getMoveset(), [])) {
+      const move = safe(() => pm.getMove(), null);
+      if (move && move.category !== MoveCategory.STATUS) power = Math.max(power, movePower(p, move));
+    }
+    return bst * clamp((p.level + 10) / (topLevel + 10), 0.3, 1.1) + clamp(power, 0, 180) * 0.4;
+  }
+
+  /** Was beim Freilassen verloren ginge: getragene Items, Shiny-Glueck, Vorteile der eigenen Starter. */
+  function keepValue(p) {
+    const items = safe(() => p.getHeldItems().reduce((a, m) => a + (m.stackCount ?? 1), 0), 0);
+    const starter = (ensureRun().starters ?? []).includes(spKey(p)) ? 30 : 0;
+    return Math.min(60, items * 5) + shinyLuckValue(p) + starter;
+  }
+
+  function shinyLuckValue(p) {
+    return safe(() => p.isShiny(), false) ? 12 * (safe(() => p.variant, 0) + 1) : 0;
+  }
+
+  /**
+   * Lohnt es sich bei vollem Team, foe gegen ein Mitglied zu tauschen? Verglichen werden Kampfwert und
+   * Typ-Abdeckung des ganzen Teams. Nie getauscht werden der Hauptträger und wer gerade kaempft; eine
+   * neue offene Schwachstelle ist nur erlaubt, wenn der Neue viel staerker ist.
+   * Liefert { out, slot, gain, ... } oder null.
+   */
+  function swapPlan(s, foe) {
+    const party = s.getPlayerParty();
+    if (party.length < 6 || !foe) return null;
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    const places = safe(() => s.currentBattle.getBattlerCount(), 1);
+    const cr = carryOf(s);
+    const top = Math.max(...party.map(p => p.level));
+    const w = coverWeights(wave);
+    const team = party.map(typeProfile);
+    const mine = typeProfile(foe);
+    const before = teamCover(team, w);
+    const foeStrength = memberStrength(foe, top);
+    let best = null;
+    party.forEach((p, slot) => {
+      if (slot < places || p === cr || safe(() => p.isOnField(), false)) return;
+      const after = teamCover(team.map((x, i) => (i === slot ? mine : x)), w);
+      const strength = foeStrength - memberStrength(p, top);
+      const cover = after.score - before.score;
+      // Neue offene Schwachstelle oder schlechtere Abdeckung nur, wenn der Neue viel staerker ist (kostet dann Punkte)
+      const newGap = after.open.some(t => !before.open.includes(t));
+      if (strength < -30 || ((newGap || cover < -2) && strength < 100)) return;
+      const gain = strength + cover * 5 + shinyLuckValue(foe) - keepValue(p);
+      if (gain >= SWAP_MIN_GAIN && (!best || gain > best.gain)) best = { out: p, slot, gain, strength, cover, before, after };
+    });
+    return best;
+  }
+
+  /** Nach dem Fang bei vollem Team: Ja (2) = behalten und jemanden freilassen, sonst die letzte Option (Nein). */
+  function captureChoice(s, phase, opts) {
+    ap.swap = null;
+    if (opts.length !== 4) return opts.length - 1;
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    const foe = safe(() => phase.getPokemon(), null);
+    // Kommt die Frage in derselben Welle noch einmal, hat der Tausch nicht geklappt: nicht behalten
+    const plan = ap.swapTriedPhase === phase ? null : safe(() => swapPlan(s, foe), null);
+    if (!plan) return 3;
+    ap.swapTriedPhase = phase;
+    ap.swap = { pid: plan.out.id, wave };
+    const names = l => l.map(t => TYPE_NAMES[t]).join("/") || "keine";
+    log(
+      `Team-Tausch: ${pname(plan.out)} L${plan.out.level} -> ${pname(foe)} L${foe.level} (Staerke ${plan.strength >= 0 ? "+" : ""}${Math.round(plan.strength)}, ` +
+        `Typ-Abdeckung ${plan.cover >= 0 ? "+" : ""}${plan.cover.toFixed(1)}, offene Schwachstellen ${names(plan.before.open)} -> ${names(plan.after.open)})`,
+    );
+    return 2;
   }
 
   // ---------------------------------------------------------------------------
@@ -3028,7 +3182,7 @@
     let idx = 0;
     if (name === "TitlePhase") idx = 0; // Classic
     else if (name === "SelectBiomePhase") idx = chooseBiome(opts);
-    else if (name === "AttemptCapturePhase") idx = opts.length - 1; // Team voll: nicht behalten
+    else if (name === "AttemptCapturePhase") idx = captureChoice(s, phase, opts); // Team voll: tauschen, wenn es sich lohnt
     // Team voll nach einem Mystery Encounter (Zusammenfassung / Pokedex / Ja / Nein): nicht behalten.
     // Sonst landet der Bot in einer Schleife aus Zusammenfassung -> Team voll -> Zusammenfassung.
     // Nicht verwechseln mit der Item-Auswahl eines Ereignisses (z. B. GTS "Tausche ein Item": 3 Items + Abbrechen),
@@ -3258,6 +3412,23 @@
       return call(6, PartyOption.CANCEL);
     }
     if (mode === PartyUiMode.RELEASE && cb) {
+      // Geplanter Tausch (ab 2.8): ueber die Freilassen-Funktion des Spiels. Nur sie nimmt das alte Pokemon aus dem
+      // Team; der Rueckruf allein wuerde bei vollem Team nichts hinzufuegen.
+      if (h.awaitingActionInput) {
+        press(h, Button.ACTION);
+        wait(200);
+        return true;
+      }
+      if (ap.releasing === cb) return false; // Abschiedstext laeuft noch
+      const slot = ap.swap?.wave === safe(() => s.currentBattle.waveIndex, -1) ? party.findIndex(p => p.id === ap.swap.pid) : -1;
+      if (slot >= 0) {
+        ap.releasing = cb;
+        ap.swap = null;
+        h.setCursor(slot);
+        h.doRelease(slot);
+        wait(300);
+        return true;
+      }
       // Nur wenn das Spiel es verlangt: schwaechstes Teammitglied freilassen
       const c = party.map((p, i) => ({ p, i })).sort((a, b) => a.p.level * 10 + a.p.species.baseTotal / 10 - (b.p.level * 10 + b.p.species.baseTotal / 10))[0];
       return call(c.i, 11 /* RELEASE */);
