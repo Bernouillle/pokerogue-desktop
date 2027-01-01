@@ -105,6 +105,23 @@ dem ersten Kampf seit App-Start bewerten.
   20 Minuten) und danach den Bot, wenn er vorher lief. Neuladen der Seite hat das Spiel in solchen Faellen nie wieder
   in Gang gebracht, ein App-Neustart jedes Mal. Das Protokoll nennt dabei den Zustand der Seite und ihre letzten Fehler.
 
+### Team verbessern (ab 2.8)
+
+Auch mit sechs Pokemon faengt der Autopilot bis Welle 184 wilde Pokemon, wenn sie ein Teammitglied klar verbessern,
+und laesst dafuer das Mitglied frei, dessen Austausch dem Team am meisten bringt:
+
+- **Staerke**: Basiswerte im Verhaeltnis zum Level, bald anstehende Entwicklung, beste Attacke.
+- **Typ-Abdeckung des ganzen Teams**: gegen jeden Typ eine sehr effektive Attacke, gegen jeden Angriffstyp jemand, der
+  resistent ist. Mehrere Anfaellige ohne einen Resistenten gelten als offene Schwachstelle. Haeufige Boss-Typen zaehlen
+  mehr, ab Welle 60 auch Drache und Gift (Rayquaza, Endynalos). Eine neue offene Schwachstelle ist nur erlaubt, wenn
+  das neue Pokemon viel staerker ist.
+- **Behalten**: Der Hauptträger und wer gerade kaempft werden nie getauscht. Getragene Items (gehen beim Freilassen
+  verloren), Shinies und eigene Starter zaehlen zugunsten des bisherigen Mitglieds.
+
+Beim Auffuellen freier Plaetze darf ein Pokemon etwas schwaecher sein, wenn es die Typ-Abdeckung verbessert. Auch neue
+Arten und Shinies, die bei vollem Team gefangen werden, kommen ins Team, wenn sich der Tausch lohnt. Das Protokoll
+meldet jeden Tausch ("Team-Tausch: ...").
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet
