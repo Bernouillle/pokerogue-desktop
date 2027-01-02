@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.8.1
+// @version  2.9.0
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.8.1";
+  const VERSION = "2.9.0";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -198,7 +198,7 @@
       // modifierId -> { n, sum }: um wie viele Wellen der Run nach der Wahl weiter kam als vergleichbare Runs (ab 2.2)
       itemGain: {},
       encounters: {}, // "encounterType:option" -> { n, sum }
-      biomes: {}, // name -> { n, sum }
+      biomeGain: {}, // Biom-ID -> { n, sum }: Wellen mehr oder weniger als ueblich (ab 2.9)
       dangers: {}, // gegnerische speciesId -> Anzahl K.O. / Run-Ende
       leads: {}, // speciesId des Anfuehrers -> { n, sum }
       carries: {}, // speciesId als Hauptträger -> { n, sum } (Welle beim Rollenende)
@@ -390,15 +390,15 @@
   }
 
   /**
-   * Belohnungen bewerten (ab 2.2): nicht nach der Endwelle des Runs, sondern danach, wie weit der Run nach der Wahl
+   * Belohnungen (ab 2.2) und Biome (ab 2.9) bewerten: nicht nach der Endwelle des Runs, sondern danach, wie weit der Run nach der Wahl
    * noch kam, verglichen mit den letzten 100 Runs, die dieselbe Welle erreicht hatten. So zaehlen fruehe Niederlagen
    * nicht gegen Items, die es nur in den ersten Wellen gibt, und spaete Items bekommen keinen Bonus, nur weil der Run
    * bis dahin ohnehin schon weit war.
    */
-  function creditItems(items, wave) {
+  function creditGain(table, entries, wave) {
     const runs = ap.memory.runs.slice(-101, -1); // ohne den gerade beendeten Run
     const first = new Map();
-    for (const e of items ?? []) {
+    for (const e of entries ?? []) {
       const [id, at] = String(e).split("@");
       const w = Number(at);
       // Eintraege ohne Welle (Run aus einer Version vor 2.2 fortgesetzt) zaehlen nicht
@@ -407,7 +407,7 @@
     }
     for (const [id, at] of first) {
       const exp = expectedRemaining(at, runs);
-      if (exp !== null) credit("itemGain", id, clamp(wave - at - exp, -60, 60));
+      if (exp !== null) credit(table, id, clamp(wave - at - exp, -60, 60));
     }
   }
 
@@ -449,14 +449,14 @@
     if (run.lead) credit("leads", run.lead, wave);
     const lastCarry = safe(() => carryOf(s), null);
     if (lastCarry) credit("carries", spKey(lastCarry), wave);
-    creditItems(run.items, wave);
+    creditGain("itemGain", run.items, wave);
     for (const e of run.encounters) {
       // Endete der Run kurz nach dem Encounter, war die Wahl vermutlich schuld: stark abwerten.
       const [key, at] = String(e).split("@");
       const encWave = Number(at) || 0;
       credit("encounters", key, encWave && wave - encWave <= 1 ? Math.min(wave, encWave) * 0.3 : wave);
     }
-    for (const b of new Set(run.biomes)) credit("biomes", b, wave);
+    creditGain("biomeGain", run.biomes, wave);
     if (!won) for (const id of enemies) mem.dangers[id] = (mem.dangers[id] ?? 0) + 1;
 
     // Kurzer Bericht, woran der Run gescheitert ist (fuer Status und Auswertung)
@@ -1334,6 +1334,206 @@
   // ---------------------------------------------------------------------------
   // Belohnungen
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Karte und Biomwahl (ab 2.9): Welche wichtigen Bosse schlaegt das Team noch nicht, und wo gibt es passende Arten?
+  // ---------------------------------------------------------------------------
+  // Aus den Spieldaten erzeugt (PokeRogue 1.12.3.3), Typ-Nummern wie TYPE_NAMES.
+  // Biom-ID: [deutscher Name, Nachfolger (ID oder ID/n = nur mit Chance 1:n offen),
+  //           Typen wilder Arten auf Level 90 ab Basiswert 400 mit Anteil in %]
+  const BIOMES = {
+    0: ["Stadt", "1", "0:30 0.2:15 3.6:5 16:5 0.10:3 2.9:3 2.6:3 11:3 17:3 11.16:2 6.13:2 3.4:2"],
+    1: ["Ebene", "2 4 9", "0:49 0.10:12 0.2:10 16:9 2.3:6 2.9:3 12:2 1.7:2 12.13:2"],
+    2: ["Grasfeld", "3", "1.11:19 11:13 3.6:13 11.17:13 0:9 3.11:6 2.11:6 11.16:2 2.6:2"],
+    3: ["Hohes Gras", "5 13", "11:18 2.6:13 6.11:10 6.16:10 3.4:10 3.6:10 0:6 9:5 3:5 3.11:3"],
+    4: ["Metropole", "30", "0:66 12:9 9.16:7 17:4 0.2:4 12.13:2 13:2 0.13:2"],
+    5: ["Wald", "27 16", "2.6:11 3.6:9 6:8 6.16:7 0.3:7 11:6 1.11:6 3.11:5 6.8:5 0:4 3:4 6.11:4 0.11:4 11.16:4 6.13:2"],
+    6: ["Meer", "10 15", "10:38 3.10:14 2.10:14 13.16:9 10.13:8 10.15:3 10.14:3 2.12:3 8.10:2 10.17:2"],
+    7: ["Sumpf", "19 3", "4.10:36 3:19 10:12 1.10:7 10.11:6 3.4:6 3.16:4 4.12:4 3.10:4 1.3:2"],
+    8: ["Strand", "6 40/2", "10:28 5.10:11 10.16:10 5.6:10 3.10:10 4.7:8 10.13:5 10.14:5 2.6:4 6.11:4 1.10:3 10.15:3"],
+    9: ["See", "8 7 26", "10:25 2.10:12 4.10:11 2.6:11 5.10:11 10.13:7 10.17:6 10.11:5 6.10:3 10.16:2"],
+    10: ["Meeresboden", "13 18/3", "10:48 7.10:10 10.12:10 10.13:10 12:4 3.10:4 10.14:3 4.10:3 3.15:3"],
+    11: ["Berg", "18 23/2 25/3", "0.2:34 4.5:10 11:10 5:8 5.8:7 2.15:4 2.9:4 2.13:4 2.16:4 1:4 5.9:4 13:2 2.8:2"],
+    12: ["Kargland", "14 11", "4:37 4.5:24 4.8:14 5:7 8:5 4.9:5 6.9:2 9.11:2 2.4:2 7.11:2"],
+    13: ["Höhle", "12 9 41/2", "0:20 5:12 2.3:10 6.11:10 2.13:10 0.4:10 1:5 4.5:5 5.8:5 2.15:5 6.10:5"],
+    14: ["Wüste", "22 26/2", "4:26 3.16:11 7.11:11 6.13:11 11.16:6 4.15:5 0.12:5 8:4 4.9:4 4.16:4 11:2 7:2 2.4:2"],
+    15: ["Eishöhle", "31", "14:36 10.14:14 4.14:9 1.14:9 6.14:9 5.14:6 10.13:4 14.16:4 13.14:4 7.14:4"],
+    16: ["Weide", "1 28", "0:23 12:15 17:13 11:11 6.17:11 3.11:4 11.17:4 0.17:4 2.9:4 13.17:2 1.13:2"],
+    17: ["Kraftwerk", "21", "12:56 12.17:9 6.12:9 1.12:9 8.12:7 12.13:4 2.12:4 7.12:3"],
+    18: ["Vulkan", "8 15/3", "9:37 5.9:16 13:8 16:8 4.9:8 2.15:8 1.13:3 3.9:3 9.15:3 4.8:3"],
+    19: ["Friedhof", "24", "7:44 7.11:17 7.9:15 3.7:9 2.7:9 4:4"],
+    20: ["Dojo", "1 27/2 29/2", "1:40 1.13:14 1.7:14 0.1:14 1.16:9 1.3:8"],
+    21: ["Fabrik", "1 41/2", "1:28 12:20 8.13:15 8:14 8.17:6 9:6 8.12:6 0:5"],
+    22: ["Alte Ruinen", "11 5/2", "13:45 2.13:20 4.13:12 8.17:8"],
+    23: ["Ödland", "12", "4.15:29 15:20 2.15:15 0.15:14 5.16:9 1.15:6 15.16:3 14.15:2"],
+    24: ["Der Abgrund", "13 25/2 23/2", "7:12 2.3:12 6.11:12 2.13:12 16.17:12 0:10 3.7:5 9.16:5 16:3"],
+    25: ["Stratosphäre", "22", "13:28 8.13:14 17:14 2.5:14 5.13:14 4.13:12 10.13:2 2.13:2"],
+    26: ["Baustelle", "17 20/2", "1:31 4:20 3:12 5.8:10 4.8:6 8.12:4 4.5:4 1.16:4 5.12:4 3.17:2 8:2"],
+    27: ["Dschungel", "29", "11:14 0:13 0.2:11 12:11 2.6:7 6.11:6 3.11:5 16:5 3.6:5 1.11:5 1:3 9:2 10:2 6.12:2 0.9:2"],
+    28: ["Feenhöhle", "15 25/2", "17:34 0.17:9 10.17:9 6.17:9 11.17:9 13.17:6 5.17:4 2.17:4 1.13:2 0:2 9.13:2 16.17:2"],
+    29: ["Tempel", "14 7/2 22/2", "7:23 7.8:18 3.7:12 2.13:12 4.7:12 7.9:7 13:5 4.13:5 3.16:5 4:3"],
+    30: ["Elendsviertel", "26 7/2", "3:21 0:16 1.16:12 13:9 2.16:8 0.16:7 3.17:4 7:4 16:3 9.16:3 6.11:3 3.16:3"],
+    31: ["Verschneiter Wald", "5 11/2 9/2", "14:20 0:18 4.14:12 11.14:12 6.14:12 11:6 0.13:6 14.16:6 7.14:6"],
+    40: ["Insel", "6", "10.13:13 2.9:10 8.14:10 14.17:10 4.8:10 5.12:10 3.16:10 7.9:8 12.13:5 11.15:5 16:4 0.16:4"],
+    41: ["Labor", "26 40", "13:22 3:14 8:14 12:14 8.13:14 8.12:8 8.17:8 0:2 7.12:2"],
+  };
+  const EVIL_TEAMS = [
+    ["Giovanni", "rocket_grunt petrel proton archer ariana rocket_boss_giovanni_1", "4.5", "4.5 14.2 12.2 9.2 13"],
+    ["Marc (Team Magma)", "magma_grunt tabitha courtney maxie", "9.4", "9 5.13 9.4 4"],
+    ["Adrian (Team Aqua)", "aqua_grunt matt shelly archie", "10.16", "10.11 10.8 10.16 10"],
+    ["Zyrus", "galactic_grunt jupiter mars saturn cyrus", "16.14", "3.2 16.2 16.14 8.15 10.15"],
+    ["G-Cis", "plasma_grunt colress zinzolin ghetsis", "16.15", "4.7 16.15 16.2 15.14"],
+    ["Flordelis", "flare_grunt bryony xerosic aliana celosia mable lysandre", "10.2", "9.0 10.2 15.4"],
+    ["Samantha", "aether_grunt faba lusamine", "5.3", "17 5.3 13"],
+    ["Bromley", "skull_grunt plumeria guzma", "6.10", "6.10 4.15 4.2 6.1"],
+    ["Rose", "macro_grunt oleana rose", "8", "8.15 8 13.2 1.2 16.2"],
+    ["Cosima", "star_grunt giacomo mela atticus ortega eri penny", "17 0", "17 8.3 0"],
+  ];
+  // EVIL_TEAMS: [Boss, Trainer der Organisation, Typen der Boss-Pokemon in Welle 115, in Welle 165]
+  const parseTypes = str => str.split(" ").map(x => x.split(".").map(Number));
+  const MAP_LAST_CHOICE_WAVE = 180; // in Welle 190 fuehrt jeder Weg ins Ende
+  const BIOME_CATCHES = 3; // so viele brauchbare Fang-Gelegenheiten je Biom werden angenommen
+
+  /** Organisation merken, sobald einer ihrer Trainer auftaucht (ab Welle 35). Sie bleibt den ganzen Run gleich. */
+  function noteEvilTeam(s, run) {
+    const key = safe(() => s.currentBattle.trainer.config.getKey(), null);
+    const team = key && EVIL_TEAMS.findIndex(t => t[1].split(" ").includes(key));
+    if (!key || team < 0 || run.evilTeam === team) return;
+    run.evilTeam = team;
+    log(`Schurken-Organisation erkannt: Boss ${EVIL_TEAMS[team][0]} in Welle 115 und 165`);
+  }
+
+  /** Wichtige Bosse: Rayquaza der Rivalin, Endynalos und, sobald bekannt, der Boss der Schurken-Organisation. */
+  function keyBosses(run) {
+    const same = str => parseTypes(str).map(def => ({ def, atk: def }));
+    const sky = { def: [T.Drache, T.Flug], atk: [T.Drache, T.Flug] };
+    const list = [
+      { name: "Rayquaza", wave: 145, weight: 1, foes: [sky] },
+      { name: "Mega-Rayquaza", wave: 195, weight: 1, foes: [{ ...sky, strongWinds: true }] },
+      { name: "Endynalos", wave: 200, weight: 1, foes: [{ def: [T.Gift, T.Drache], atk: [T.Gift, T.Drache, T.Feuer] }] },
+    ];
+    const evil = EVIL_TEAMS[run?.evilTeam];
+    if (evil) {
+      list.push({ name: evil[0], wave: 115, weight: 0.8, foes: same(evil[2]) });
+      list.push({ name: evil[0], wave: 165, weight: 0.8, foes: same(evil[3]) });
+    }
+    return list;
+  }
+
+  /** Wie gut ist ein Pokemon (Typen def, Attackentypen atk) gegen foe? 0 bis 1: sehr effektiv treffen und standhalten. */
+  function bossAnswer(x, foe) {
+    let off = 0;
+    for (const a of x.atk) {
+      let e = typeEff(a, foe.def);
+      // Mega-Rayquaza: Luftstroemungen heben die Schwaechen des Typs Flug auf
+      if (foe.strongWinds && typeEff(a, [T.Flug]) > 1) e /= 2;
+      off = Math.max(off, e);
+    }
+    const danger = Math.max(...foe.atk.map(a => typeEff(a, x.def)));
+    const hit = off >= 4 ? 1 : off >= 2 ? 0.85 : off >= 1 ? 0.35 : 0.1;
+    return hit * (danger >= 4 ? 0.25 : danger >= 2 ? 0.55 : danger >= 1 ? 0.9 : 1);
+  }
+
+  /** Je Boss-Pokemon die beste Antwort im Team (best) und je Boss die Luecke (gap, 0 = gut abgedeckt, 1 = nichts). */
+  function bossGaps(s) {
+    const party = s.getPlayerParty();
+    const top = Math.max(...party.map(p => p.level));
+    const team = party.map(p => ({ ...typeProfile(p), f: clamp((p.level + 10) / (top + 10), 0.4, 1) }));
+    return keyBosses(ensureRun()).map(b => {
+      const best = b.foes.map(foe => Math.max(0, ...team.map(x => bossAnswer(x, foe) * x.f)));
+      return { ...b, best, gap: 1 - best.reduce((a, v) => a + v, 0) / best.length };
+    });
+  }
+
+  /** Bis zu welcher Welle faengt der Bot noch fuers Team? (siehe tryCatch) */
+  function lastCatchWave(s) {
+    return s.getPlayerParty().length >= 6 ? SWAP_BEFORE_WAVE - 1 : Math.min(P().catchUntilWave, SWAP_BEFORE_WAVE - 1);
+  }
+
+  /**
+   * Wie gut hilft ein Biom ab Welle arrive gegen die offenen Bosse? Chance, dort eine Art zu fangen, die eine
+   * Luecke verkleinert, gewichtet nach Naehe des Bosses. Arten greifen im Modell mit ihren eigenen Typen an.
+   */
+  function biomeFit(id, arrive, gaps, until) {
+    const b = BIOMES[id];
+    const waves = clamp((until - arrive + 1) / 10, 0, 1);
+    if (!b || !waves) return 0;
+    const kinds = (b.kinds ||= b[2].split(" ").map(x => {
+      const [types, pct] = x.split(":");
+      const def = types.split(".").map(Number);
+      return { def, atk: def, p: pct / 100 };
+    }));
+    let fit = 0;
+    for (const g of gaps) {
+      if (g.wave < arrive + 3) continue;
+      const near = clamp(1 - (g.wave - arrive - 10) / 120, 0.35, 1);
+      let gain = 0;
+      for (const k of kinds) g.foes.forEach((foe, i) => (gain += (k.p * Math.max(0, bossAnswer(k, foe) - g.best[i])) / g.foes.length));
+      fit += g.weight * near * (1 - (1 - Math.min(1, gain)) ** (BIOME_CATCHES * waves));
+    }
+    return fit;
+  }
+
+  /** Erfahrung (ab 2.9): Wie viel weiter als ueblich kamen Runs nach diesem Biom? Hoechstens +-6. */
+  function biomeLearned(id) {
+    const e = ap.memory?.biomeGain?.[id];
+    return e?.n ? clamp((e.sum / (e.n + 5)) * 0.25, -6, 6) : 0;
+  }
+
+  function biomeRater(s) {
+    const gaps = bossGaps(s);
+    const until = lastCatchWave(s);
+    const memo = new Map();
+    const score = (id, arrive) => biomeFit(id, arrive, gaps, until) * 12 + biomeLearned(id);
+    /** Wert aller weiteren Biome nach dem Wechsel in Welle wave, mit Karte (waehlen) oder ohne (Zufall). */
+    const ahead = (id, wave, choose) => {
+      if (wave > MAP_LAST_CHOICE_WAVE || !BIOMES[id]) return 0;
+      const key = `${id}:${wave}:${choose}`;
+      if (memo.has(key)) return memo.get(key);
+      const links = BIOMES[id][1].split(" ").map(x => x.split("/").map(Number));
+      const v = links.map(([to]) => score(to, wave + 1) + 0.75 * ahead(to, wave + 10, choose));
+      // Alle Kombinationen offener Wege mit ihrer Wahrscheinlichkeit durchgehen
+      let sum = 0;
+      let total = 0;
+      for (let set = 1; set < 1 << links.length; set++) {
+        let p = 1;
+        const open = [];
+        links.forEach(([, n = 1], i) => {
+          if (set & (1 << i)) {
+            p *= 1 / n;
+            open.push(v[i]);
+          } else p *= 1 - 1 / n;
+        });
+        if (!p) continue;
+        total += p;
+        sum += p * (choose ? Math.max(...open) : open.reduce((a, x) => a + x, 0) / open.length);
+      }
+      const out = total ? sum / total : 0;
+      memo.set(key, out);
+      return out;
+    };
+    return { gaps, score, ahead };
+  }
+
+  const gapText = gaps => gaps.map(g => `${g.name} W${g.wave} ${Math.round(g.gap * 100)} %`).join(", ");
+
+  /**
+   * Wert der Karte als Belohnung: Wie viel besser werden die naechsten Biome, wenn der Bot waehlen darf statt das
+   * Spiel zu losen? Gross bei offenen Luecken und passenden Verzweigungen, klein bei gut abgedecktem Team oder spaet.
+   */
+  function mapValue(s) {
+    if (safe(() => s.modifiers.some(m => className(m) === "MapModifier"), false)) return 0; // eine genuegt
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    const { gaps, ahead } = biomeRater(s);
+    const next = Math.ceil(wave / 10) * 10;
+    const id = safe(() => s.arena.biomeId, -1);
+    const v = clamp(2 + (ahead(id, next, true) - ahead(id, next, false)) * 1.5, 2, 28);
+    if (ap.mapLogWave !== wave) {
+      ap.mapLogWave = wave;
+      log(`Karte angeboten: Wert ${v.toFixed(1)}, Luecken: ${gapText(gaps.filter(g => g.wave > wave))}`);
+    }
+    return v;
+  }
+
   function typeId(type) {
     return safe(() => type.id, "") || safe(() => type.constructor.name, "?");
   }
@@ -1594,6 +1794,8 @@
       return { value: wantMore ? (balls < 5 ? 14 : 5) + (base - 6) * 0.3 : 2, target: null };
     }
     if (cls === "DoubleBattleChanceBoosterModifierType" || /LURE/.test(id)) return { value: -5, target: null };
+
+    if (id === "MAP") return { value: safe(() => mapValue(s), base), target: null };
 
     // Halte-Items (Leftovers, Muschelglocke, Fokusband, Flinkklaue ...) an die Staerksten
     if (needsTarget) {
@@ -2960,7 +3162,9 @@
       const run = ensureRun();
       run.wave = wave;
       const biome = safe(() => s.arena.biomeId, null);
-      if (biome !== null && run.biomes.at(-1) !== biome) run.biomes.push(biome);
+      if (biome !== null && String(run.biomes.at(-1)).split("@")[0] !== String(biome)) run.biomes.push(`${biome}@${wave}`);
+      safe(() => noteBiomeName(biome));
+      safe(() => noteEvilTeam(s, run));
       if (!run.starters.length) run.starters = s.getPlayerParty().map(p => safe(() => p.species.getRootSpeciesId?.() ?? p.species.speciesId, 0));
       safe(() => reviewCarry(s, wave), null);
       ap.memory.currentRun = run;
@@ -3203,7 +3407,7 @@
     const name = phase?.phaseName;
     let idx = 0;
     if (name === "TitlePhase") idx = 0; // Classic
-    else if (name === "SelectBiomePhase") idx = chooseBiome(opts);
+    else if (name === "SelectBiomePhase") idx = chooseBiome(s, opts);
     else if (name === "AttemptCapturePhase") idx = captureChoice(s, phase, opts); // Team voll: tauschen, wenn es sich lohnt
     // Team voll nach einem Mystery Encounter (Zusammenfassung / Pokedex / Ja / Nein): nicht behalten.
     // Sonst landet der Bot in einer Schleife aus Zusammenfassung -> Team voll -> Zusammenfassung.
@@ -3223,16 +3427,35 @@
     return opts.slice(0, -1).some(o => names.has(String(o.label ?? "")));
   }
 
-  function chooseBiome(opts) {
+  /** Biom-ID zu einem Menuetext: deutsche Namen stehen in BIOMES, andere Sprachen lernt der Bot nach der Wahl. */
+  function biomeIdOf(label) {
+    const known = ap.memory?.biomeNames?.[label];
+    if (known !== undefined) return known;
+    return Number(Object.keys(BIOMES).find(id => BIOMES[id][0] === label) ?? -1);
+  }
+
+  function noteBiomeName(biome) {
+    if (ap.chosenBiome && biomeIdOf(ap.chosenBiome) < 0) (ap.memory.biomeNames ||= {})[ap.chosenBiome] = biome;
+    ap.chosenBiome = null;
+  }
+
+  /** Mit Karte: das Biom mit den passendsten Arten gegen offene Bosse, samt Erfahrung und Aussicht auf die Wege danach. */
+  function chooseBiome(s, opts) {
+    const wave = safe(() => s.currentBattle.waveIndex, 0);
+    const rater = biomeRater(s);
     let best = 0;
     let bestV = -Infinity;
-    opts.forEach((o, i) => {
-      const v = learnedBonus("biomes", String(o.label)) + rnd() * 3;
+    const rated = opts.map((o, i) => {
+      const id = biomeIdOf(String(o.label));
+      const v = rater.score(id, wave + 1) + 0.75 * rater.ahead(id, wave + 10, true) + rnd();
       if (v > bestV) {
         bestV = v;
         best = i;
       }
+      return `${o.label} ${v.toFixed(1)}`;
     });
+    ap.chosenBiome = String(opts[best].label);
+    log(`Biomwahl: ${ap.chosenBiome} (${rated.join(", ")}), Luecken: ${gapText(rater.gaps.filter(g => g.wave > wave))}`);
     return best;
   }
 
