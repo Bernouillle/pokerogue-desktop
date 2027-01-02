@@ -122,6 +122,23 @@ Beim Auffuellen freier Plaetze darf ein Pokemon etwas schwaecher sein, wenn es d
 Arten und Shinies, die bei vollem Team gefangen werden, kommen ins Team, wenn sich der Tausch lohnt. Das Protokoll
 meldet jeden Tausch ("Team-Tausch: ...").
 
+### Karte und Biomwahl (ab 2.9)
+
+Mit der Karte darf der Autopilot an Verzweigungen das naechste Biom waehlen, ohne sie lost das Spiel. Ihr Wert als
+Belohnung haengt vom Team ab (2 bis 28 statt fest 2):
+
+- **Luecken**: Wie gut schlaegt das Team Rayquaza (Welle 145), Mega-Rayquaza (195), Endynalos (200) und den Boss der
+  Schurken-Organisation (115 und 165)? Es zaehlt, ob jemand sehr effektiv trifft und den Attacken standhaelt. Welche
+  Organisation es ist, erkennt der Autopilot am ersten ihrer Trainer (Welle 35).
+- **Biome**: Wie wahrscheinlich liefert ein Biom eine Art, die eine Luecke schliesst? Nahe Bosse zaehlen mehr. Die Tabelle
+  `BIOMES` stammt aus den Spieldaten und muss angepasst werden, wenn PokeRogue seine Biome aendert.
+- **Wert der Karte**: Vorteil des Waehlens gegenueber dem Losen ueber die naechsten Biome. Klein bei gut abgedecktem Team
+  und kurz vor Welle 185, denn danach wird nicht mehr fuers Team gefangen.
+
+Dazu kommt die Erfahrung, wie weit Runs nach einem Biom kamen (hoechstens 6 Punkte). Bis 2.8 war sie unter der Nummer
+des Bioms gespeichert, wurde aber unter dem Namen gesucht, die Wahl war deshalb zufaellig. Die alten Zaehler werden nicht
+uebernommen. Das Protokoll meldet "Biomwahl: ..." und "Karte angeboten: ...".
+
 ### Neuronales Netz fuer Kampfzuege (ab 2.0)
 
 Ein kleines neuronales Netz (40 Eingaben, zwei versteckte Schichten mit 64 und 32 Neuronen, eine Ausgabe) bewertet
