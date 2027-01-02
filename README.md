@@ -89,8 +89,8 @@ bewertet sie in den Lerndaten (`trials`): Jeder Run zaehlt mit den Wellen ueber 
 30 Runs, getrennt nach mit und ohne. Eine Neuerung laeuft mindestens 8 Runs, bevor sie verworfen werden kann. Danach
 bleibt sie an, wenn sie nicht klar schlechter ist; verworfene Neuerungen werden in 15 % der Runs erneut probiert, und
 bewaehrte bekommen gelegentlich einen Vergleichsrun ohne. Die Ei-Attacken baut er in das beste Moveset aus allen
-Attacken ein, die die Starterauswahl anbietet (Staerke, gleicher Typ, Typvielfalt). Ei-Attacken kann er erst nach
-dem ersten Kampf seit App-Start bewerten.
+Attacken ein, die die Starterauswahl anbietet (Staerke, gleicher Typ, Typvielfalt). Ab 2.8.1
+gilt das auch fuer einen Run, der direkt nach dem App-Start beginnt.
 
 ### Starter-Lerndaten und Stabilitaet (ab 2.7)
 

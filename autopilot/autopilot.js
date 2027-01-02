@@ -1,6 +1,6 @@
 // ==PokeRogueAutopilot==
 // @name     PokeRogue Desktop Autopilot
-// @version  2.8.0
+// @version  2.8.1
 // @requires window.__pokerogue.game (PokeRogue Desktop, Offline-Modus)
 // ==/PokeRogueAutopilot==
 //
@@ -17,7 +17,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "2.8.0";
+  const VERSION = "2.8.1";
   const MEMORY_FORMAT = 1;
 
   if (window.__autopilot?.stop) {
@@ -2236,9 +2236,31 @@
     return power * accuracyOf(move) * (types.includes(move.type) ? 1.5 : 1) * (hasAttr(move, "RechargeAttr") ? 0.6 : 1);
   }
 
+  /**
+   * Klasse der Attacken-Objekte, um Attacken nach ID nachzuschlagen. Nach einem Kampf ist sie bekannt. Direkt nach
+   * dem App-Start (ab 2.8.1) liefert sie ein Pokemon, das genau wie beim Run-Start erzeugt und gleich wieder entfernt wird.
+   */
+  function ensureMoveCtor(s, id, h) {
+    if (ap.MoveCtor) return;
+    let p = null;
+    try {
+      const species = h.starterContainers.find(c => c?.species?.speciesId === id).species;
+      h.setStarter(id, false);
+      p = s.addPlayerPokemon(species, 5, 0, 0, 0, false, 0, [15, 15, 15, 15, 15, 15], 0);
+      p.tryPopulateMoveset(h.starterMoveset.slice());
+      ap.MoveCtor = p.getMoveset().find(Boolean)?.constructor ?? null;
+    } catch (e) {
+      log(`Attacken vor dem ersten Kampf nicht lesbar: ${e.message}`, "warn");
+    } finally {
+      safe(() => p?.destroy());
+    }
+  }
+
   /** Bestes Moveset aus allen angebotenen Attacken; null, wenn keine Ei-Attacke hineinkommt. */
   function eggMoveset(s, id, h) {
-    if (!ap.MoveCtor || !(s.gameData.starterData[id]?.eggMoves > 0)) return null;
+    if (!(s.gameData.starterData[id]?.eggMoves > 0)) return null;
+    ensureMoveCtor(s, id, h);
+    if (!ap.MoveCtor) return null;
     const all = starterMoveOptions(s, id, h, true);
     const base = new Set(starterMoveOptions(s, id, h, false));
     const eggIds = all.filter(m => !base.has(m));
